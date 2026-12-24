@@ -27,4 +27,7 @@ tasks.register<JavaExec>("q3Eval") {
     classpath = evaluation.runtimeClasspath
     mainClass.set("Q3EvalKt")
     args(providers.gradleProperty("q3Dir").getOrElse(""))
+    providers.gradleProperty("mlkitDir").orNull?.let {
+        args(it, providers.gradleProperty("newLabels").get())
+    }
 }

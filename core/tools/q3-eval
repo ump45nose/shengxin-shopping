@@ -1,5 +1,15 @@
 #!/bin/sh
 set -eu
 dir=$(cd "${1:?请传入 runs/prevalidate/q3 目录}" && pwd)
+shift
+if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 3 ] || [ "$1" != --mlkit ]; then
+        echo "usage: q3-eval Q3_DIR [--mlkit OCR_DIR NEW_LABELS_JSON]" >&2
+        exit 2
+    fi
+    ocr=$(cd "$2" && pwd)
+    labels=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+    set -- "-PmlkitDir=$ocr" "-PnewLabels=$labels"
+fi
 cd "$(dirname "$0")/../.."
-exec ./gradlew -q core:q3Eval "-Pq3Dir=$dir"
+exec ./gradlew -q core:q3Eval "-Pq3Dir=$dir" "$@"
