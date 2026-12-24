@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+dir=$(cd "${1:?请传入 runs/prevalidate/q3 目录}" && pwd)
+cd "$(dirname "$0")/../.."
+exec ./gradlew -q core:q3Eval "-Pq3Dir=$dir"

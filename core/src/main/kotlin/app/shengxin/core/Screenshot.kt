@@ -1,0 +1,115 @@
+package app.shengxin.core
+
+import app.shengxin.core.SpecField.*
+import java.math.BigDecimal
+
+data class OcrLine(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int)
+data class Field<T>(val value: T, val suspicious: Boolean = false, val reason: String? = null)
+data class ParsedQuote(val price: Field<Long>?, val spec: Map<SpecField, Field<Int>>, val link: String?)
+
+private val url = Regex("""https?://[^\s，。；】]+""", RegexOption.IGNORE_CASE)
+
+fun parseScreenshot(lines: List<OcrLine>): ParsedQuote {
+    val ordered = lines.sortedWith(compareBy<OcrLine> { it.top }.thenBy { it.left })
+    val link = ordered.firstNotNullOfOrNull { url.find(it.text)?.value }
+    // 合并同一视觉行内分开的价格标签、货币符号和数字。
+    val rows = mutableListOf<MutableList<OcrLine>>()
+    for (line in ordered) {
+        val anchor = rows.lastOrNull()?.first()
+        if (anchor == null || line.top >= (anchor.top + anchor.bottom) / 2) rows.add(mutableListOf())
+        rows.last().add(line)
+    }
+    val text = rows.map { row ->
+        row.sortedBy { it.left }.joinToString("|") { url.replace(it.text, "") }
+            .replace(Regex("""(?<=[¥￥:：])\||\|(?=[¥￥元])"""), "")
+            .replace('￥', '¥').replace('：', ':').replace(Regex("""\s+"""), "")
+    }.filter { it.isNotEmpty() }
+    return ParsedQuote(findPrice(text), findSpec(text), link)
+}
+
+private const val paid = """实付|实际支付|到手价?|券后价?|补贴后价?"""
+private const val normal = """单品价|商品价|拼单价|秒杀价|价格|售价|原价|划线价"""
+private const val warning = """优惠|立减|红包|合计|共计|总计|省"""
+private val money = Regex("""($paid|$normal|$warning)?[:]?(-?¥|¥-)?(\d+(?:\.\d{1,2})?)(?![\d.])(元)?""")
+private val risk = Regex(warning)
+private val product = Regex("""\d+(?:抽|包|片|提|卷|层|克|毫升|kg|ml)""", RegexOption.IGNORE_CASE)
+private data class Candidate(val fen: Long, val rank: Int, val distance: Int, val nearbyRisk: Boolean)
+
+private fun findPrice(rows: List<String>): Field<Long>? {
+    val candidates = mutableListOf<Candidate>()
+    val products = rows.indices.filter { product.containsMatchIn(rows[it]) }
+    for ((index, row) in rows.withIndex()) {
+        val adjacent = rows.subList(maxOf(0, index - 1), minOf(rows.size, index + 2))
+        for (match in money.findAll(row)) {
+            val (label, symbol, number, yuan) = match.destructured
+            if (label.isEmpty() && symbol.isEmpty() && yuan.isEmpty()) continue
+            val fen = runCatching { BigDecimal(number).movePointRight(2).longValueExact() }.getOrNull() ?: continue
+            val prefix = row.substring(0, match.range.first)
+            val rank = when {
+                '-' in symbol || prefix.endsWith("-") || risk.matches(label) -> 0
+                Regex(paid).matches(label) -> 4
+                label == "单品价" || label == "商品价" -> 3
+                label == "秒杀价" || label == "拼单价" -> 2
+                label == "原价" || label == "划线价" || risk.containsMatchIn(prefix) -> 0
+                symbol.isNotEmpty() -> 1
+                else -> 0
+            }
+            val distance = products.minOfOrNull { kotlin.math.abs(it - index) } ?: 0
+            candidates += Candidate(fen, rank, distance, adjacent.any(risk::containsMatchIn))
+        }
+    }
+    val best = candidates.sortedWith(compareByDescending<Candidate> { it.rank }.thenBy { it.distance }).firstOrNull()
+        ?: return null
+    val ambiguous = candidates.filter { best.rank != 4 || it.rank == 4 }.any { it.fen != best.fen }
+    val reason = when {
+        best.nearbyRisk || best.rank == 0 -> "附近有优惠、原价或整单金额"
+        ambiguous -> "有多个金额，请确认单品实付"
+        else -> null
+    }
+    return Field(best.fen, reason != null, reason)
+}
+
+private fun findSpec(rows: List<String>): Map<SpecField, Field<Int>> {
+    val fields = mutableMapOf<SpecField, Field<Int>>()
+    fun put(key: SpecField, value: Int?, reason: String? = null) {
+        if (value == null || value <= 0) return
+        val previous = fields[key]
+        if (previous == null) fields[key] = Field(value, reason != null, reason)
+        else if (previous.value != value) fields[key] = Field(previous.value, true, "有多种规格")
+    }
+    val text = rows.joinToString("\n").lowercase()
+    fun first(pattern: String) = Regex(pattern).find(text)?.groupValues?.get(1)?.toIntOrNull()
+    val bundle = first("""(\d+)(?:提|箱)""")
+    val perUnit = first("""每(?:提|箱)(?:含|有)?(\d+)包""") ?: first("""(\d+)包/(?:提|箱)""")
+    val packs = first("""(\d+)(?:包(?!邮|赔)|卷|袋)""") ?: if ("单包" in text) 1 else null
+    val quantity = first("""(?m)(?:^|\||包|袋|瓶)[x×*](\d+)(?:$|\|)""")
+    if (bundle != null) {
+        put(QUANTITY, bundle, if (perUnit == null) "缺每提或每箱包数" else null)
+        put(PACKS_PER_UNIT, perUnit)
+    } else {
+        put(PACKS, packs ?: perUnit)
+        put(QUANTITY, quantity)
+    }
+    for (match in Regex("""(\d+)层""").findAll(text)) put(LAYERS, match.groupValues[1].toIntOrNull())
+    val pulls = Regex("""(\d+)抽(?!纸)""").findAll(text).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+    // “12包960抽” 是总抽数，先转回每包抽数，避免重复乘包数。
+    val total = first("""(?:\d+包(?:整箱)?|共|总计?)(\d+)抽(?!纸)""")
+    val each = if (total != null && packs != null && packs > 0 && total % packs == 0) total / packs else null
+    put(PULLS, each)
+    for (count in pulls) if (each == null || count != total) put(PULLS, count)
+    put(PIECES, first("""(\d+)片"""))
+    val size = Regex("""(\d+)(?:mm|毫米)?[x×*](\d+)(?:mm?|毫米)""").find(text)
+    if (size != null) {
+        put(WIDTH_MM, size.groupValues[1].toIntOrNull())
+        put(LENGTH_MM, size.groupValues[2].toIntOrNull())
+    }
+    for (match in Regex("""(\d+(?:\.\d+)?)(kg|千克|公斤|克|g|ml|毫升|升|l)(?![a-z])""").findAll(text)) {
+        val (number, unit) = match.destructured
+        val factor = if (unit in setOf("kg", "千克", "公斤", "升", "l")) 3 else 0
+        val key = if (unit in setOf("ml", "毫升", "升", "l")) MILLILITERS else GRAMS
+        val value = runCatching { BigDecimal(number).movePointRight(factor).intValueExact() }.getOrNull()
+        if (key == GRAMS && packs != null && fields[key]?.value?.toLong()?.times(packs) == value?.toLong()) continue
+        put(key, value)
+    }
+    return fields
+}
