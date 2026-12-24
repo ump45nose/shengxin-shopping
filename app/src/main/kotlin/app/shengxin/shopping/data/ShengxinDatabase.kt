@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LocalQuoteMediaEntity::class,
         LocalQuoteDraftEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class ShengxinDatabase : RoomDatabase() {
@@ -63,10 +63,62 @@ abstract class ShengxinDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_quote_drafts_new` (
+                        `itemId` TEXT NOT NULL,
+                        `productId` TEXT NOT NULL,
+                        `priceFen` INTEGER,
+                        `priceSuspicious` INTEGER NOT NULL,
+                        `priceSuspiciousReason` TEXT,
+                        `spec_layers` INTEGER,
+                        `spec_pulls` INTEGER,
+                        `spec_packs` INTEGER,
+                        `spec_packsPerUnit` INTEGER,
+                        `spec_quantity` INTEGER,
+                        `spec_lengthMm` INTEGER,
+                        `spec_widthMm` INTEGER,
+                        `spec_grams` INTEGER,
+                        `spec_milliliters` INTEGER,
+                        `spec_pieces` INTEGER,
+                        `specSuspicious` TEXT NOT NULL,
+                        `store` TEXT,
+                        `link` TEXT,
+                        `screenshotPath` TEXT,
+                        `thumbnailPath` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`itemId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `local_quote_drafts_new` (
+                        `itemId`, `productId`, `priceFen`, `priceSuspicious`, `priceSuspiciousReason`,
+                        `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                        `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`,
+                        `specSuspicious`, `store`, `link`, `screenshotPath`, `thumbnailPath`, `createdAt`
+                    )
+                    SELECT
+                        `itemId`, `productId`, `priceFen`, `priceSuspicious`, `priceSuspiciousReason`,
+                        `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                        `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`,
+                        CASE WHEN `bundleSuspicious` != 0 THEN 'QUANTITY' || char(9) || '缺每提或每箱包数' ELSE '' END,
+                        `store`, `link`, `screenshotPath`, `thumbnailPath`, `createdAt`
+                    FROM `local_quote_drafts`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `local_quote_drafts`")
+                db.execSQL("ALTER TABLE `local_quote_drafts_new` RENAME TO `local_quote_drafts`")
+            }
+        }
+
         fun open(context: Context): ShengxinDatabase = Room.databaseBuilder(
             context.applicationContext,
             ShengxinDatabase::class.java,
             "shengxin_local.db",
-        ).addMigrations(MIGRATION_1_2).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
     }
 }

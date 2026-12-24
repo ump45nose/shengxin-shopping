@@ -17,6 +17,7 @@ import app.shengxin.shopping.ShengxinApp
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.extractSuspiciousSpecFields
 import app.shengxin.shopping.data.isAutoConfirmable
 import app.shengxin.shopping.share.OcrEngine
 import app.shengxin.shopping.share.QaScreenRoute
@@ -255,7 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 else -> {
-                    // 未齐全或存在可疑项时只写本机草稿表，不写入同步报价表
+                    // 未齐全或存在任意可疑字段时只写本机草稿表，不写入同步报价表
                     repository.saveDraft(
                         itemId = itemId,
                         productId = product.id,
@@ -263,7 +264,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         priceSuspicious = parsed.price?.suspicious == true,
                         priceSuspiciousReason = parsed.price?.reason,
                         spec = Spec.from(parsed.spec),
-                        bundleSuspicious = parsed.spec[SpecField.QUANTITY]?.suspicious == true,
+                        suspiciousSpecFields = extractSuspiciousSpecFields(parsed, item.basis),
                         store = pending.storeHint,
                         link = incomingLink,
                         screenshotPath = pending.screenshotPath,
@@ -350,7 +351,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
-        bundleSuspicious: Boolean,
+        suspiciousSpecFields: Map<SpecField, String>,
     ) {
         viewModelScope.launch {
             repository.updateDraft(
@@ -358,7 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 priceFen = priceFen,
                 priceSuspicious = priceSuspicious,
                 spec = spec,
-                bundleSuspicious = bundleSuspicious,
+                suspiciousSpecFields = suspiciousSpecFields,
             )
         }
     }

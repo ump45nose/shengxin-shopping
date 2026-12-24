@@ -109,7 +109,7 @@ fun ItemDetailScreen(
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
-        bundleSuspicious: Boolean,
+        suspiciousSpecFields: Map<SpecField, String>,
     ) -> Unit,
     onConfirmDraft: (
         priceFen: Long,
@@ -152,7 +152,9 @@ fun ItemDetailScreen(
     var packsPerUnitText by remember(stateKey) { mutableStateOf(initialSpec?.packsPerUnit?.toString().orEmpty()) }
     var quantityText by remember(stateKey) {
         mutableStateOf(
-            initialSpec?.quantity?.takeIf { it > 1 || activeDraft?.bundleSuspicious == true }?.toString().orEmpty()
+            initialSpec?.quantity?.takeIf {
+                it > 1 || SpecField.QUANTITY in activeDraft?.suspiciousSpecFields.orEmpty()
+            }?.toString().orEmpty()
         )
     }
     var lengthMmText by remember(stateKey) { mutableStateOf(initialSpec?.lengthMm?.toString().orEmpty()) }
@@ -165,8 +167,8 @@ fun ItemDetailScreen(
         mutableStateOf(activeDraft?.priceSuspicious == true)
     }
     val priceSuspiciousReason = remember(stateKey) { activeDraft?.priceSuspiciousReason }
-    var bundleSuspicious by remember(stateKey) {
-        mutableStateOf(activeDraft?.bundleSuspicious == true)
+    var suspiciousSpecs by remember(stateKey) {
+        mutableStateOf(activeDraft?.suspiciousSpecFields.orEmpty())
     }
     var userEdited by remember(stateKey) { mutableStateOf(false) }
 
@@ -189,7 +191,7 @@ fun ItemDetailScreen(
                 mlText = formalQuote.spec.milliliters?.toString().orEmpty()
                 piecesText = formalQuote.spec.pieces?.toString().orEmpty()
                 priceSuspicious = false
-                bundleSuspicious = false
+                suspiciousSpecs = emptyMap()
             }
         }
     }
@@ -233,8 +235,12 @@ fun ItemDetailScreen(
     val showPriceError = (fromDraftOrEdit && !validPrice) || priceSuspicious
     val showBundleRow = packsPerUnitText.isNotEmpty() ||
         (quantityText.toIntOrNull() ?: 0) > 1 ||
-        bundleSuspicious
-    val showBundlePerUnitError = bundleSuspicious && packsPerUnitText.toIntOrNull() == null && packsText.toIntOrNull() == null
+        SpecField.QUANTITY in suspiciousSpecs ||
+        SpecField.PACKS_PER_UNIT in suspiciousSpecs
+    val showBundlePerUnitError = suspiciousSpecs[SpecField.QUANTITY]?.contains("包数") == true &&
+        packsPerUnitText.toIntOrNull() == null &&
+        packsText.toIntOrNull() == null
+    val hasUnresolvedSuspicious = priceSuspicious || suspiciousSpecs.isNotEmpty()
 
     val canConfirmDraft = activeDraft != null && validPrice && missingFields.isEmpty() && !showBundlePerUnitError
 
@@ -244,7 +250,7 @@ fun ItemDetailScreen(
         priceSuspicious = priceSuspicious,
         priceSuspiciousReason = priceSuspiciousReason,
         missingFields = if (fromDraftOrEdit) missingFields else emptySet(),
-        bundleSuspicious = showBundlePerUnitError,
+        suspiciousSpecs = suspiciousSpecs,
     )
 
     val priceFocusRequester = remember(stateKey) { FocusRequester() }
@@ -255,15 +261,15 @@ fun ItemDetailScreen(
         }
     }
 
-    // 草稿仅在价格与规格齐全且不可疑后升级为正式 Quote；否则仅更新本机草稿表
-    LaunchedEffect(userEdited, priceFen, currentSpec, priceSuspicious, bundleSuspicious, draftTimestamp) {
+    // 草稿仅在价格与规格齐全且没有任何未解决可疑项后升级为正式 Quote；否则仅更新本机草稿表
+    LaunchedEffect(userEdited, priceFen, currentSpec, priceSuspicious, suspiciousSpecs, draftTimestamp) {
         if (isQaMode || !userEdited) return@LaunchedEffect
         if (activeDraft != null) {
             delay(250)
-            if (validPrice && missingFields.isEmpty() && !priceSuspicious && !showBundlePerUnitError) {
+            if (validPrice && missingFields.isEmpty() && !hasUnresolvedSuspicious && !showBundlePerUnitError) {
                 onConfirmDraft(priceFen!!, currentSpec, activeDraft.store, activeDraft.link)
             } else {
-                onUpdateDraft(priceFen, priceSuspicious, currentSpec, bundleSuspicious)
+                onUpdateDraft(priceFen, priceSuspicious, currentSpec, suspiciousSpecs)
             }
         } else if (validPrice && missingFields.isEmpty()) {
             delay(200)
@@ -403,6 +409,7 @@ fun ItemDetailScreen(
                         onAction = if (!isQaMode && canConfirmDraft) {
                             {
                                 priceSuspicious = false
+                                suspiciousSpecs = emptyMap()
                                 onConfirmDraft(
                                     priceFen!!,
                                     currentSpec,
@@ -485,8 +492,30 @@ fun ItemDetailScreen(
                         }
                     }
 
+                    fun specErrorState(field: SpecField): Pair<Boolean, String?> {
+                        val missing = fromDraftOrEdit && field in missingFields
+                        val suspicious = field in suspiciousSpecs
+                        return when {
+                            missing -> true to "未识别"
+                            suspicious -> true to "待确认"
+                            else -> false to null
+                        }
+                    }
+
+                    val (layersError, layersErrorText) = specErrorState(SpecField.LAYERS)
+                    val (pullsError, pullsErrorText) = specErrorState(SpecField.PULLS)
+                    val (packsError, packsErrorText) = specErrorState(SpecField.PACKS)
+                    val (gramsError, gramsErrorText) = specErrorState(SpecField.GRAMS)
+                    val (mlError, mlErrorText) = specErrorState(SpecField.MILLILITERS)
+                    val (piecesError, piecesErrorText) = specErrorState(SpecField.PIECES)
+                    val (lengthError, lengthErrorText) = specErrorState(SpecField.LENGTH_MM)
+                    val (widthError, widthErrorText) = specErrorState(SpecField.WIDTH_MM)
+                    val (packsPerUnitError, packsPerUnitErrorText) = specErrorState(SpecField.PACKS_PER_UNIT)
+                    val (quantityError, quantityErrorText) = specErrorState(SpecField.QUANTITY)
+
                     val hasAnyError = showPriceError ||
                         (fromDraftOrEdit && missingFields.isNotEmpty()) ||
+                        suspiciousSpecs.isNotEmpty() ||
                         showBundlePerUnitError
 
                     Row(
@@ -528,40 +557,90 @@ fun ItemDetailScreen(
                                 basis = item.basis,
                                 priceText = priceText,
                                 onPriceChange = {
-                                    priceText = it
-                                    priceSuspicious = false
-                                    userEdited = true
+                                    if (it != priceText) {
+                                        priceText = it
+                                        priceSuspicious = false
+                                        userEdited = true
+                                    }
                                 },
                                 priceError = showPriceError,
                                 priceErrorText = when {
-                                    priceSuspicious -> "待确认"
                                     fromDraftOrEdit && !validPrice -> "未识别"
+                                    priceSuspicious -> "待确认"
                                     else -> null
                                 },
                                 priceFocusRequester = priceFocusRequester,
                                 forcePriceFocusedVisual = isQaMode && showPriceError,
                                 layersText = layersText,
-                                onLayersChange = { layersText = digitsOnly(it); userEdited = true },
-                                layersError = fromDraftOrEdit && SpecField.LAYERS in missingFields,
+                                onLayersChange = {
+                                    val next = digitsOnly(it)
+                                    if (next != layersText) {
+                                        layersText = next
+                                        suspiciousSpecs = suspiciousSpecs - SpecField.LAYERS
+                                        userEdited = true
+                                    }
+                                },
+                                layersError = layersError,
+                                layersErrorText = layersErrorText,
                                 pullsText = pullsText,
-                                onPullsChange = { pullsText = digitsOnly(it); userEdited = true },
-                                pullsError = fromDraftOrEdit && SpecField.PULLS in missingFields,
+                                onPullsChange = {
+                                    val next = digitsOnly(it)
+                                    if (next != pullsText) {
+                                        pullsText = next
+                                        suspiciousSpecs = suspiciousSpecs - SpecField.PULLS
+                                        userEdited = true
+                                    }
+                                },
+                                pullsError = pullsError,
+                                pullsErrorText = pullsErrorText,
                                 packsText = packsText,
                                 onPacksChange = {
-                                    packsText = digitsOnly(it)
-                                    if (packsText.isNotEmpty()) bundleSuspicious = false
-                                    userEdited = true
+                                    val next = digitsOnly(it)
+                                    if (next != packsText) {
+                                        packsText = next
+                                        suspiciousSpecs = clearSpecSuspicious(
+                                            suspiciousSpecs,
+                                            SpecField.PACKS,
+                                            clearMissingPerUnit = next.isNotEmpty(),
+                                        )
+                                        userEdited = true
+                                    }
                                 },
-                                packsError = fromDraftOrEdit && SpecField.PACKS in missingFields,
+                                packsError = packsError,
+                                packsErrorText = packsErrorText,
                                 gramsText = gramsText,
-                                onGramsChange = { gramsText = digitsOnly(it); userEdited = true },
-                                gramsError = fromDraftOrEdit && SpecField.GRAMS in missingFields,
+                                onGramsChange = {
+                                    val next = digitsOnly(it)
+                                    if (next != gramsText) {
+                                        gramsText = next
+                                        suspiciousSpecs = suspiciousSpecs - SpecField.GRAMS
+                                        userEdited = true
+                                    }
+                                },
+                                gramsError = gramsError,
+                                gramsErrorText = gramsErrorText,
                                 mlText = mlText,
-                                onMlChange = { mlText = digitsOnly(it); userEdited = true },
-                                mlError = fromDraftOrEdit && SpecField.MILLILITERS in missingFields,
+                                onMlChange = {
+                                    val next = digitsOnly(it)
+                                    if (next != mlText) {
+                                        mlText = next
+                                        suspiciousSpecs = suspiciousSpecs - SpecField.MILLILITERS
+                                        userEdited = true
+                                    }
+                                },
+                                mlError = mlError,
+                                mlErrorText = mlErrorText,
                                 piecesText = piecesText,
-                                onPiecesChange = { piecesText = digitsOnly(it); userEdited = true },
-                                piecesError = fromDraftOrEdit && SpecField.PIECES in missingFields,
+                                onPiecesChange = {
+                                    val next = digitsOnly(it)
+                                    if (next != piecesText) {
+                                        piecesText = next
+                                        suspiciousSpecs = suspiciousSpecs - SpecField.PIECES
+                                        userEdited = true
+                                    }
+                                },
+                                piecesError = piecesError,
+                                piecesErrorText = piecesErrorText,
                             )
 
                             if (item.basis == CompareBasis.PER_SQUARE_METER_SINGLE_LAYER) {
@@ -572,9 +651,16 @@ fun ItemDetailScreen(
                                     PaperLabeledInput(
                                         label = "长(mm)",
                                         value = lengthMmText,
-                                        onValueChange = { lengthMmText = digitsOnly(it); userEdited = true },
-                                        isError = fromDraftOrEdit && SpecField.LENGTH_MM in missingFields,
-                                        errorText = if (fromDraftOrEdit && SpecField.LENGTH_MM in missingFields) "未识别" else null,
+                                        onValueChange = {
+                                            val next = digitsOnly(it)
+                                            if (next != lengthMmText) {
+                                                lengthMmText = next
+                                                suspiciousSpecs = suspiciousSpecs - SpecField.LENGTH_MM
+                                                userEdited = true
+                                            }
+                                        },
+                                        isError = lengthError,
+                                        errorText = lengthErrorText,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -582,9 +668,16 @@ fun ItemDetailScreen(
                                     PaperLabeledInput(
                                         label = "宽(mm)",
                                         value = widthMmText,
-                                        onValueChange = { widthMmText = digitsOnly(it); userEdited = true },
-                                        isError = fromDraftOrEdit && SpecField.WIDTH_MM in missingFields,
-                                        errorText = if (fromDraftOrEdit && SpecField.WIDTH_MM in missingFields) "未识别" else null,
+                                        onValueChange = {
+                                            val next = digitsOnly(it)
+                                            if (next != widthMmText) {
+                                                widthMmText = next
+                                                suspiciousSpecs = suspiciousSpecs - SpecField.WIDTH_MM
+                                                userEdited = true
+                                            }
+                                        },
+                                        isError = widthError,
+                                        errorText = widthErrorText,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -601,12 +694,22 @@ fun ItemDetailScreen(
                                         label = "每${item.purchaseUnit}包数",
                                         value = packsPerUnitText,
                                         onValueChange = {
-                                            packsPerUnitText = digitsOnly(it)
-                                            if (packsPerUnitText.isNotEmpty()) bundleSuspicious = false
-                                            userEdited = true
+                                            val next = digitsOnly(it)
+                                            if (next != packsPerUnitText) {
+                                                packsPerUnitText = next
+                                                suspiciousSpecs = clearSpecSuspicious(
+                                                    suspiciousSpecs,
+                                                    SpecField.PACKS_PER_UNIT,
+                                                    clearMissingPerUnit = next.isNotEmpty(),
+                                                )
+                                                userEdited = true
+                                            }
                                         },
-                                        isError = showBundlePerUnitError || (fromDraftOrEdit && SpecField.PACKS_PER_UNIT in missingFields),
-                                        errorText = if (showBundlePerUnitError) "缺每提包数" else null,
+                                        isError = showBundlePerUnitError || packsPerUnitError,
+                                        errorText = when {
+                                            showBundlePerUnitError -> "缺每${item.purchaseUnit}包数"
+                                            else -> packsPerUnitErrorText
+                                        },
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -615,10 +718,16 @@ fun ItemDetailScreen(
                                         label = "${item.purchaseUnit}数",
                                         value = quantityText,
                                         onValueChange = {
-                                            quantityText = digitsOnly(it)
-                                            userEdited = true
+                                            val next = digitsOnly(it)
+                                            if (next != quantityText) {
+                                                quantityText = next
+                                                suspiciousSpecs = suspiciousSpecs - SpecField.QUANTITY
+                                                userEdited = true
+                                            }
                                         },
                                         placeholder = "1",
+                                        isError = quantityError,
+                                        errorText = quantityErrorText,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -1141,21 +1250,27 @@ private fun QuoteFieldsPrimaryRow(
     layersText: String,
     onLayersChange: (String) -> Unit,
     layersError: Boolean,
+    layersErrorText: String?,
     pullsText: String,
     onPullsChange: (String) -> Unit,
     pullsError: Boolean,
+    pullsErrorText: String?,
     packsText: String,
     onPacksChange: (String) -> Unit,
     packsError: Boolean,
+    packsErrorText: String?,
     gramsText: String,
     onGramsChange: (String) -> Unit,
     gramsError: Boolean,
+    gramsErrorText: String?,
     mlText: String,
     onMlChange: (String) -> Unit,
     mlError: Boolean,
+    mlErrorText: String?,
     piecesText: String,
     onPiecesChange: (String) -> Unit,
     piecesError: Boolean,
+    piecesErrorText: String?,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1183,7 +1298,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = layersText,
                     onValueChange = onLayersChange,
                     isError = layersError,
-                    errorText = if (layersError) "未识别" else null,
+                    errorText = layersErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -1193,7 +1308,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = pullsText,
                     onValueChange = onPullsChange,
                     isError = pullsError,
-                    errorText = if (pullsError) "未识别" else null,
+                    errorText = pullsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -1203,7 +1318,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = packsText,
                     onValueChange = onPacksChange,
                     isError = packsError,
-                    errorText = if (packsError) "未识别" else null,
+                    errorText = packsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -1215,7 +1330,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = gramsText,
                     onValueChange = onGramsChange,
                     isError = gramsError,
-                    errorText = if (gramsError) "未识别" else null,
+                    errorText = gramsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.2f),
@@ -1225,6 +1340,8 @@ private fun QuoteFieldsPrimaryRow(
                     value = packsText,
                     onValueChange = onPacksChange,
                     placeholder = "1",
+                    isError = packsError,
+                    errorText = packsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(0.9f),
@@ -1236,7 +1353,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = mlText,
                     onValueChange = onMlChange,
                     isError = mlError,
-                    errorText = if (mlError) "未识别" else null,
+                    errorText = mlErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.2f),
@@ -1246,6 +1363,8 @@ private fun QuoteFieldsPrimaryRow(
                     value = packsText,
                     onValueChange = onPacksChange,
                     placeholder = "1",
+                    isError = packsError,
+                    errorText = packsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(0.9f),
@@ -1257,7 +1376,7 @@ private fun QuoteFieldsPrimaryRow(
                     value = piecesText,
                     onValueChange = onPiecesChange,
                     isError = piecesError,
-                    errorText = if (piecesError) "未识别" else null,
+                    errorText = piecesErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.2f),
@@ -1267,6 +1386,8 @@ private fun QuoteFieldsPrimaryRow(
                     value = packsText,
                     onValueChange = onPacksChange,
                     placeholder = "1",
+                    isError = packsError,
+                    errorText = packsErrorText,
                     tabularNums = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(0.9f),
@@ -1370,25 +1491,72 @@ private fun EvidenceSectionList(evidence: List<Evidence>) {
     }
 }
 
-private fun buildDetailAlertMessage(
+internal fun buildDetailAlertMessage(
     hasDraft: Boolean,
     showPriceMissing: Boolean,
     priceSuspicious: Boolean,
     priceSuspiciousReason: String?,
     missingFields: Set<SpecField>,
-    bundleSuspicious: Boolean,
+    suspiciousSpecs: Map<SpecField, String>,
 ): String? {
     val missingNames = buildList {
         if (showPriceMissing) add("价格")
-        missingFields.forEach { add(it.label()) }
+        missingFields.sortedBy { it.ordinal }.forEach { add(it.label()) }
     }
-    return when {
-        missingNames.isNotEmpty() -> "未识别到${missingNames.joinToString("、")}"
-        priceSuspicious -> priceSuspiciousReason?.let { "价格待确认 · $it" } ?: "价格待确认，请核对单品实付"
-        bundleSuspicious -> "缺每提或每箱包数，请补充"
-        hasDraft -> "新报价待确认"
-        else -> null
+    val activeSuspicious = buildList<Pair<String, String?>> {
+        if (priceSuspicious && !showPriceMissing) {
+            add("价格" to priceSuspiciousReason?.trim()?.takeIf { it.isNotEmpty() })
+        }
+        suspiciousSpecs.entries
+            .filter { (field, _) -> field !in missingFields }
+            .sortedBy { it.key.ordinal }
+            .forEach { (field, reason) ->
+                add(field.label() to reason.trim().takeIf { it.isNotEmpty() })
+            }
     }
+    val suspiciousNames = activeSuspicious.map { it.first }
+
+    val headlineParts = buildList {
+        if (missingNames.isNotEmpty()) add("未识别到${missingNames.joinToString("、")}")
+        if (suspiciousNames.isNotEmpty()) add("${suspiciousNames.joinToString("、")}待确认")
+    }
+
+    if (headlineParts.isEmpty()) {
+        return if (hasDraft) "新报价待确认" else null
+    }
+
+    if (missingNames.isEmpty() && activeSuspicious.size == 1) {
+        val (name, reason) = activeSuspicious.single()
+        return if (reason != null) "${name}待确认 · $reason" else "${name}待确认"
+    }
+
+    val headline = headlineParts.joinToString("；")
+    val detailLines = activeSuspicious.mapNotNull { (name, reason) ->
+        reason?.let { "$name：$it" }
+    }
+    return if (detailLines.isEmpty()) {
+        headline
+    } else {
+        buildString {
+            append(headline)
+            detailLines.forEach { line ->
+                append('\n')
+                append(line)
+            }
+        }
+    }
+}
+
+private fun clearSpecSuspicious(
+    current: Map<SpecField, String>,
+    field: SpecField,
+    clearMissingPerUnit: Boolean,
+): Map<SpecField, String> {
+    var next = current - field
+    if (clearMissingPerUnit && next[SpecField.QUANTITY]?.contains("包数") == true) {
+        next = next - SpecField.QUANTITY
+    }
+    return next
 }
 
 private fun digitsOnly(raw: String): String = raw.filter { it.isDigit() }

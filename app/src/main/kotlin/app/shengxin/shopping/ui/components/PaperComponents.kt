@@ -209,13 +209,14 @@ fun PaperAlertBanner(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             PcIcon(
                 name = PcIconName.WARNING,
                 size = 18.dp,
                 tint = PaperTokens.Destructive,
+                modifier = Modifier.padding(top = 1.dp),
             )
             Text(
                 text = message,

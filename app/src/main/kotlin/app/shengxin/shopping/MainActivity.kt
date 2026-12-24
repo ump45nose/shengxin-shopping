@@ -182,13 +182,13 @@ private fun ShengxinRoot(
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = onCopyLink,
                         onOpenLink = onOpenLink,
-                        onUpdateDraft = { fen, suspicious, spec, bundleSusp ->
+                        onUpdateDraft = { fen, suspicious, spec, suspiciousSpecs ->
                             viewModel.updateDraft(
                                 itemId = currentDetail.item.id,
                                 priceFen = fen,
                                 priceSuspicious = suspicious,
                                 spec = spec,
-                                bundleSuspicious = bundleSusp,
+                                suspiciousSpecFields = suspiciousSpecs,
                             )
                         },
                         onConfirmDraft = { fen, spec, store, link ->

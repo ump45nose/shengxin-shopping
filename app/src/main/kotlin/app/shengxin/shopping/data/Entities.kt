@@ -14,6 +14,7 @@ import app.shengxin.core.Product
 import app.shengxin.core.Purchase
 import app.shengxin.core.Quote
 import app.shengxin.core.Spec
+import app.shengxin.core.SpecField
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
@@ -184,7 +185,7 @@ data class LocalQuoteDraftEntity(
     val priceSuspicious: Boolean,
     val priceSuspiciousReason: String?,
     @Embedded(prefix = "spec_") val spec: SpecEmbedded,
-    val bundleSuspicious: Boolean,
+    val specSuspicious: String,
     val store: String?,
     val link: String?,
     val screenshotPath: String?,
@@ -199,13 +200,38 @@ data class QuoteDraft(
     val priceSuspicious: Boolean,
     val priceSuspiciousReason: String?,
     val spec: Spec,
-    val bundleSuspicious: Boolean,
+    val suspiciousSpecFields: Map<SpecField, String> = emptyMap(),
     val store: String?,
     val link: String?,
     val screenshotPath: String?,
     val thumbnailPath: String?,
     val createdAt: Instant,
-)
+) {
+    val hasSuspiciousFields: Boolean
+        get() = priceSuspicious || suspiciousSpecFields.isNotEmpty()
+}
+
+fun encodeSuspiciousSpecs(fields: Map<SpecField, String>): String =
+    fields.entries
+        .sortedBy { it.key.ordinal }
+        .joinToString("\n") { (field, reason) ->
+            val safeReason = reason.replace("\\", "\\\\").replace("\t", " ").replace("\n", " ").trim()
+            "${field.name}\t$safeReason"
+        }
+
+fun decodeSuspiciousSpecs(raw: String?): Map<SpecField, String> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    val result = linkedMapOf<SpecField, String>()
+    for (line in raw.lineSequence()) {
+        if (line.isBlank()) continue
+        val sep = line.indexOf('\t')
+        val keyName = if (sep >= 0) line.substring(0, sep) else line
+        val reason = if (sep >= 0) line.substring(sep + 1).replace("\\\\", "\\") else ""
+        val field = runCatching { SpecField.valueOf(keyName.trim()) }.getOrNull() ?: continue
+        result[field] = reason.trim()
+    }
+    return result
+}
 
 fun LocalQuoteDraftEntity.toDomain(): QuoteDraft = QuoteDraft(
     itemId = itemId,
@@ -214,7 +240,7 @@ fun LocalQuoteDraftEntity.toDomain(): QuoteDraft = QuoteDraft(
     priceSuspicious = priceSuspicious,
     priceSuspiciousReason = priceSuspiciousReason,
     spec = spec.toCore(),
-    bundleSuspicious = bundleSuspicious,
+    suspiciousSpecFields = decodeSuspiciousSpecs(specSuspicious),
     store = store,
     link = link,
     screenshotPath = screenshotPath,
@@ -229,7 +255,7 @@ fun QuoteDraft.toEntity(): LocalQuoteDraftEntity = LocalQuoteDraftEntity(
     priceSuspicious = priceSuspicious,
     priceSuspiciousReason = priceSuspiciousReason,
     spec = SpecEmbedded.from(spec),
-    bundleSuspicious = bundleSuspicious,
+    specSuspicious = encodeSuspiciousSpecs(suspiciousSpecFields),
     store = store,
     link = link,
     screenshotPath = screenshotPath,

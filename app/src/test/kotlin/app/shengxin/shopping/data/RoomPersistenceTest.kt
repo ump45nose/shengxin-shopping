@@ -251,7 +251,7 @@ class RoomPersistenceTest {
             priceSuspicious = true,
             priceSuspiciousReason = "附近有优惠、原价或整单金额",
             spec = Spec(layers = 3, pulls = 100, packs = 24),
-            bundleSuspicious = false,
+            suspiciousSpecFields = emptyMap(),
             store = "拼多多",
             link = null,
             screenshotPath = "/tmp/c26.jpg",
@@ -326,7 +326,7 @@ class RoomPersistenceTest {
             priceSuspicious = false,
             priceSuspiciousReason = null,
             spec = Spec(),
-            bundleSuspicious = false,
+            suspiciousSpecFields = emptyMap(),
             store = null,
             link = null,
             screenshotPath = "/tmp/unreadable.jpg",
@@ -339,7 +339,7 @@ class RoomPersistenceTest {
             priceFen = 1990L,
             priceSuspicious = false,
             spec = Spec(layers = 3),
-            bundleSuspicious = false,
+            suspiciousSpecFields = emptyMap(),
         )
         val quotesDuringDraft = db.quoteDao().observeByItem(item.id).first()
         assertEquals(1, quotesDuringDraft.size)
@@ -397,6 +397,125 @@ class RoomPersistenceTest {
             link = null,
         )
         assertFalse(isAutoConfirmable(suspiciousBundle, CompareBasis.PER_100_PULLS))
+
+        val suspiciousPacksOnWipes = ParsedQuote(
+            price = Field(1511L, suspicious = false),
+            spec = mapOf(
+                SpecField.PIECES to Field(80),
+                SpecField.PACKS to Field(5, suspicious = true, reason = "请确认所选规格的包数"),
+            ),
+            link = null,
+        )
+        assertFalse(isAutoConfirmable(suspiciousPacksOnWipes, CompareBasis.PER_PIECE))
+        assertEquals(
+            mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+            extractSuspiciousSpecFields(suspiciousPacksOnWipes, CompareBasis.PER_PIECE),
+        )
+
+        val suspiciousLayersOnTissue = clean.copy(
+            spec = clean.spec + (SpecField.LAYERS to Field(3, suspicious = true, reason = "有多种规格")),
+        )
+        assertFalse(isAutoConfirmable(suspiciousLayersOnTissue, CompareBasis.PER_100_PULLS))
+
+        val irrelevantSpecSuspicious = ParsedQuote(
+            price = Field(1511L, suspicious = false),
+            spec = mapOf(
+                SpecField.PIECES to Field(80),
+                SpecField.PACKS to Field(1),
+                SpecField.PULLS to Field(80, suspicious = true, reason = "有多种规格"),
+            ),
+            link = null,
+        )
+        assertTrue(isAutoConfirmable(irrelevantSpecSuspicious, CompareBasis.PER_PIECE))
+        assertTrue(extractSuspiciousSpecFields(irrelevantSpecSuspicious, CompareBasis.PER_PIECE).isEmpty())
+    }
+
+    @Test
+    fun suspiciousSpecFieldDoesNotAutoConfirmAndPersistsUntilConfirmed() = runTest {
+        val item = repository.createItem(
+            name = "得宝纯水湿巾",
+            category = Category.WIPES,
+            purchaseUnit = "包",
+            basis = CompareBasis.PER_PIECE,
+            manualGood = BigDecimal("0.04"),
+            manualUsual = BigDecimal("0.05"),
+        )
+        val productId = item.preferredProductId!!
+
+        // 模拟样本 05：价格与包数均可疑（1至5包），且包含与湿巾无关的抽数字段
+        val parsed = ParsedQuote(
+            price = Field(1511L, suspicious = true, reason = "促销价格或小数点需确认"),
+            spec = mapOf(
+                SpecField.PIECES to Field(80, suspicious = false),
+                SpecField.PACKS to Field(5, suspicious = true, reason = "请确认所选规格的包数"),
+                SpecField.PULLS to Field(80, suspicious = true, reason = "有多种规格"),
+            ),
+            link = null,
+        )
+        assertFalse(isAutoConfirmable(parsed, item.basis))
+        val suspiciousSpecs = extractSuspiciousSpecFields(parsed, item.basis)
+        assertEquals(mapOf(SpecField.PACKS to "请确认所选规格的包数"), suspiciousSpecs)
+
+        // 只存草稿，不写正式 Quote
+        repository.saveDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = parsed.price?.value,
+            priceSuspicious = parsed.price?.suspicious == true,
+            priceSuspiciousReason = parsed.price?.reason,
+            spec = Spec.from(parsed.spec),
+            suspiciousSpecFields = suspiciousSpecs,
+            store = "拼多多",
+            link = null,
+            screenshotPath = "/tmp/pdd-05.png",
+            thumbnailPath = "/tmp/thumb-05.png",
+        )
+
+        assertTrue(db.quoteDao().observeByItem(item.id).first().isEmpty())
+        val summaryBefore = repository.observeItemSummaries().first().single()
+        assertTrue(summaryBefore.hasPendingDraft)
+        assertNull(summaryBefore.latestQuote)
+        assertNull(summaryBefore.verdict)
+
+        val detailBefore = repository.observeItemDetail(item.id).first()
+        assertNotNull(detailBefore?.pendingDraft)
+        assertTrue(detailBefore!!.pendingDraft!!.priceSuspicious)
+        assertEquals(
+            mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+            detailBefore.pendingDraft!!.suspiciousSpecFields,
+        )
+
+        // 仅改过价格时，包数依然可疑，仍保留为草稿不生成正式报价
+        repository.updateDraft(
+            itemId = item.id,
+            priceFen = 1511L,
+            priceSuspicious = false,
+            spec = Spec(pieces = 80, packs = 5),
+            suspiciousSpecFields = suspiciousSpecs,
+        )
+        assertTrue(db.quoteDao().observeByItem(item.id).first().isEmpty())
+        val detailAfterPriceOnly = repository.observeItemDetail(item.id).first()
+        assertFalse(detailAfterPriceOnly!!.pendingDraft!!.priceSuspicious)
+        assertEquals(
+            mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+            detailAfterPriceOnly.pendingDraft!!.suspiciousSpecFields,
+        )
+
+        // 用户确认全部可疑字段后，才写入正式 Quote 并清掉草稿
+        val promoted = repository.promoteDraft(
+            itemId = item.id,
+            priceFen = 1511L,
+            spec = Spec(pieces = 80, packs = 5),
+            store = "拼多多",
+            link = null,
+        )
+        assertNotNull(promoted)
+        assertEquals(1, db.quoteDao().observeByItem(item.id).first().size)
+        val summaryAfter = repository.observeItemSummaries().first().single()
+        assertFalse(summaryAfter.hasPendingDraft)
+        assertEquals(1511L, summaryAfter.latestQuote?.priceFen)
+        assertEquals(5, summaryAfter.latestQuote?.spec?.packs)
+        assertEquals(Verdict.STOCK_UP, summaryAfter.verdict)
     }
 
     @Test
@@ -429,7 +548,7 @@ class RoomPersistenceTest {
             priceSuspicious = true,
             priceSuspiciousReason = "可疑",
             spec = Spec(layers = 3, pulls = 100, packs = 24),
-            bundleSuspicious = false,
+            suspiciousSpecFields = emptyMap(),
             store = null,
             link = null,
             screenshotPath = null,

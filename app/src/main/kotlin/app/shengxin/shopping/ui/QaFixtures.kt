@@ -190,7 +190,7 @@ object QaFixtures {
             priceSuspicious = false,
             priceSuspiciousReason = null,
             spec = Spec(layers = 3, pulls = 130, packs = null),
-            bundleSuspicious = false,
+            suspiciousSpecFields = emptyMap(),
             store = "京东自营",
             link = base.latestQuote?.link,
             screenshotPath = null,

@@ -12,6 +12,7 @@ import app.shengxin.core.Product
 import app.shengxin.core.Purchase
 import app.shengxin.core.Quote
 import app.shengxin.core.Spec
+import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.Verdict
 import app.shengxin.core.aggregate
@@ -27,10 +28,55 @@ import java.time.temporal.ChronoUnit
 const val LOCAL_FAMILY_ID = "local"
 const val LOCAL_NICKNAME = "我"
 
+fun CompareBasis.relevantSpecFields(): Set<SpecField> = when (this) {
+    CompareBasis.PER_100_PULLS -> setOf(
+        SpecField.LAYERS,
+        SpecField.PULLS,
+        SpecField.PACKS,
+        SpecField.PACKS_PER_UNIT,
+        SpecField.QUANTITY,
+    )
+    CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> setOf(
+        SpecField.LAYERS,
+        SpecField.PULLS,
+        SpecField.PACKS,
+        SpecField.PACKS_PER_UNIT,
+        SpecField.QUANTITY,
+        SpecField.LENGTH_MM,
+        SpecField.WIDTH_MM,
+    )
+    CompareBasis.PER_GRAM -> setOf(
+        SpecField.GRAMS,
+        SpecField.PACKS,
+        SpecField.PACKS_PER_UNIT,
+        SpecField.QUANTITY,
+    )
+    CompareBasis.PER_ML -> setOf(
+        SpecField.MILLILITERS,
+        SpecField.PACKS,
+        SpecField.PACKS_PER_UNIT,
+        SpecField.QUANTITY,
+    )
+    CompareBasis.PER_PIECE -> setOf(
+        SpecField.PIECES,
+        SpecField.PACKS,
+        SpecField.PACKS_PER_UNIT,
+        SpecField.QUANTITY,
+    )
+}
+
+fun extractSuspiciousSpecFields(parsed: ParsedQuote, basis: CompareBasis): Map<SpecField, String> {
+    val relevant = basis.relevantSpecFields()
+    return parsed.spec.entries
+        .filter { (field, value) -> field in relevant && value.suspicious }
+        .sortedBy { it.key.ordinal }
+        .associate { (field, value) -> field to value.reason?.trim().orEmpty() }
+}
+
 fun isAutoConfirmable(parsed: ParsedQuote, basis: CompareBasis): Boolean {
     val price = parsed.price ?: return false
     if (price.value <= 0L || price.suspicious) return false
-    if (parsed.spec.values.any { it.suspicious }) return false
+    if (extractSuspiciousSpecFields(parsed, basis).isNotEmpty()) return false
     return unitPrice(price.value, Spec.from(parsed.spec), basis) is UnitPriceResult.Ok
 }
 
@@ -355,7 +401,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         priceSuspicious: Boolean,
         priceSuspiciousReason: String?,
         spec: Spec,
-        bundleSuspicious: Boolean,
+        suspiciousSpecFields: Map<SpecField, String>,
         store: String?,
         link: String?,
         screenshotPath: String?,
@@ -368,7 +414,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             priceSuspicious = priceSuspicious,
             priceSuspiciousReason = priceSuspiciousReason,
             spec = spec,
-            bundleSuspicious = bundleSuspicious,
+            suspiciousSpecFields = suspiciousSpecFields,
             store = store?.takeIf { it.isNotBlank() },
             link = link?.takeIf { it.isNotBlank() },
             screenshotPath = screenshotPath,
@@ -384,7 +430,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
-        bundleSuspicious: Boolean,
+        suspiciousSpecFields: Map<SpecField, String>,
     ): QuoteDraft? {
         val existing = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
         val updated = existing.copy(
@@ -392,7 +438,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             priceSuspicious = priceSuspicious,
             priceSuspiciousReason = if (priceSuspicious) existing.priceSuspiciousReason else null,
             spec = spec,
-            bundleSuspicious = bundleSuspicious,
+            suspiciousSpecFields = suspiciousSpecFields,
         )
         db.localQuoteDraftDao().upsert(updated.toEntity())
         return updated

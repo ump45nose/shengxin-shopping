@@ -1,6 +1,10 @@
 package app.shengxin.shopping.ui
 
+import app.shengxin.core.SpecField
 import app.shengxin.shopping.data.computeTopCenterSquareCrop
+import app.shengxin.shopping.data.decodeSuspiciousSpecs
+import app.shengxin.shopping.data.encodeSuspiciousSpecs
+import app.shengxin.shopping.ui.screens.buildDetailAlertMessage
 import java.math.BigDecimal
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -62,5 +66,82 @@ class AppHelpersTest {
 
         val wait = computeRulerPosition(BigDecimal("1.95"), good, usual)
         assertTrue(wait > 0.75f && wait <= 0.96f, "Expected wait segment, got $wait")
+    }
+
+    @Test
+    fun roundTripsSuspiciousSpecMapEncoding() {
+        val original = linkedMapOf(
+            SpecField.PACKS to "请确认所选规格的包数",
+            SpecField.QUANTITY to "缺每提或每箱包数",
+            SpecField.LAYERS to "",
+        )
+        val encoded = encodeSuspiciousSpecs(original)
+        assertEquals(original, decodeSuspiciousSpecs(encoded))
+        assertEquals(emptyMap(), decodeSuspiciousSpecs(""))
+        assertEquals(emptyMap(), decodeSuspiciousSpecs(null))
+    }
+
+    @Test
+    fun buildsAlertMessageForAllMissingAndSuspiciousFields() {
+        // 样本 05：价格与包数同时可疑，提示条列明两者名称及各自原因
+        val bothSuspicious = buildDetailAlertMessage(
+            hasDraft = true,
+            showPriceMissing = false,
+            priceSuspicious = true,
+            priceSuspiciousReason = "促销价格或小数点需确认",
+            missingFields = emptySet(),
+            suspiciousSpecs = mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+        )
+        assertEquals(
+            "价格、包数待确认\n价格：促销价格或小数点需确认\n包数：请确认所选规格的包数",
+            bothSuspicious,
+        )
+
+        // 仅包数可疑（例如改过价格后，包数仍待确认）
+        val packsOnly = buildDetailAlertMessage(
+            hasDraft = true,
+            showPriceMissing = false,
+            priceSuspicious = false,
+            priceSuspiciousReason = null,
+            missingFields = emptySet(),
+            suspiciousSpecs = mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+        )
+        assertEquals("包数待确认 · 请确认所选规格的包数", packsOnly)
+
+        // 仅价格可疑
+        val priceOnly = buildDetailAlertMessage(
+            hasDraft = true,
+            showPriceMissing = false,
+            priceSuspicious = true,
+            priceSuspiciousReason = "附近有优惠、原价或整单金额",
+            missingFields = emptySet(),
+            suspiciousSpecs = emptyMap(),
+        )
+        assertEquals("价格待确认 · 附近有优惠、原价或整单金额", priceOnly)
+
+        // 价格未识别 + 包数可疑
+        val missingAndSuspicious = buildDetailAlertMessage(
+            hasDraft = true,
+            showPriceMissing = true,
+            priceSuspicious = false,
+            priceSuspiciousReason = null,
+            missingFields = emptySet(),
+            suspiciousSpecs = mapOf(SpecField.PACKS to "请确认所选规格的包数"),
+        )
+        assertEquals(
+            "未识别到价格；包数待确认\n包数：请确认所选规格的包数",
+            missingAndSuspicious,
+        )
+
+        // U3-manual：价格和包数均未识别
+        val manualMissing = buildDetailAlertMessage(
+            hasDraft = true,
+            showPriceMissing = true,
+            priceSuspicious = false,
+            priceSuspiciousReason = null,
+            missingFields = setOf(SpecField.PACKS),
+            suspiciousSpecs = emptyMap(),
+        )
+        assertEquals("未识别到价格、包数", manualMissing)
     }
 }
