@@ -1,0 +1,187 @@
+package app.shengxin.shopping.ui
+
+import app.shengxin.core.Category
+import app.shengxin.core.CompareBasis
+import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.SpecField
+import app.shengxin.core.Verdict
+import app.shengxin.shopping.ui.theme.PcIconName
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.text.DecimalFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val quoteTimeFormat = DateTimeFormatter.ofPattern("MM/dd HH:mm")
+private val wholeNumberFormat = DecimalFormat("#,##0")
+private val decimalNumberFormat = DecimalFormat("#,##0.##")
+
+fun parseYuanToFen(raw: String): Long? {
+    val cleaned = raw.trim()
+        .removePrefix("¥")
+        .removePrefix("￥")
+        .replace(",", "")
+        .trim()
+    if (cleaned.isEmpty()) return null
+    val decimal = cleaned.toBigDecimalOrNull() ?: return null
+    if (decimal.signum() < 0) return null
+    if (decimal.stripTrailingZeros().scale() > 2) return null
+    return runCatching { decimal.movePointRight(2).longValueExact() }.getOrNull()
+}
+
+fun parsePositiveDecimal(raw: String): BigDecimal? {
+    val cleaned = raw.trim().removePrefix("¥").removePrefix("￥").replace(",", "").trim()
+    if (cleaned.isEmpty()) return null
+    val decimal = cleaned.toBigDecimalOrNull() ?: return null
+    return decimal.takeIf { it.signum() > 0 }
+}
+
+fun formatFenToYuan(fen: Long): String =
+    BigDecimal.valueOf(fen, 2).setScale(2, RoundingMode.HALF_UP).toPlainString()
+
+fun formatUnitPrice(value: BigDecimal): String =
+    value.setScale(2, RoundingMode.HALF_UP).toPlainString()
+
+fun formatDeltaVsGood(unitPrice: BigDecimal, goodLine: BigDecimal): Pair<String, Boolean>? {
+    if (goodLine.signum() <= 0) return null
+    val diff = unitPrice.subtract(goodLine)
+    val pct = diff.abs().multiply(BigDecimal(100)).divide(goodLine, 1, RoundingMode.HALF_UP)
+    val text = if (diff.signum() <= 0) "↓ ${pct.toPlainString()}%" else "↑ ${pct.toPlainString()}%"
+    return text to (diff.signum() <= 0)
+}
+
+fun formatQuoteTime(instant: Instant): String =
+    instant.atZone(ZoneId.systemDefault()).format(quoteTimeFormat)
+
+fun formatTotalAmount(totalAmount: BigDecimal, basis: CompareBasis): String {
+    val formatted = if (basis == CompareBasis.PER_SQUARE_METER_SINGLE_LAYER) {
+        decimalNumberFormat.format(totalAmount.setScale(1, RoundingMode.HALF_UP))
+    } else {
+        wholeNumberFormat.format(totalAmount.setScale(0, RoundingMode.HALF_UP))
+    }
+    val unit = when (basis) {
+        CompareBasis.PER_100_PULLS -> "抽"
+        CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "㎡"
+        CompareBasis.PER_GRAM -> "克"
+        CompareBasis.PER_ML -> "毫升"
+        CompareBasis.PER_PIECE -> "片"
+    }
+    return "共 $formatted $unit"
+}
+
+/**
+ * 价尺上当前单位价点的归一化位置 [0.04f, 0.96f]。
+ * 三段比例与设计稿 U3-detail 一致：囤 [0, 0.4375] · 买 [0.4375, 0.7375] · 等 [0.7375, 1.0]。
+ * 无常价时为两段：囤 [0, 0.50] · 买 [0.50, 1.0]。
+ */
+fun computeRulerPosition(unitPrice: BigDecimal, goodLine: BigDecimal, usual: BigDecimal?): Float {
+    val v = unitPrice.toDouble()
+    val g = goodLine.toDouble()
+    if (usual != null && usual > goodLine) {
+        val u = usual.toDouble()
+        val span = (u - g).coerceAtLeast(0.01)
+        val minV = (g - span * (0.4375 / 0.30)).coerceAtLeast(0.0)
+        val maxV = u + span * (0.2625 / 0.30)
+        return when {
+            v <= g -> {
+                if (g <= minV) 0.4375f
+                else (((v - minV) / (g - minV)) * 0.4375).toFloat().coerceIn(0.04f, 0.4375f)
+            }
+            v <= u -> {
+                (0.4375 + ((v - g) / (u - g)) * 0.30).toFloat().coerceIn(0.4375f, 0.7375f)
+            }
+            else -> {
+                (0.7375 + ((v - u) / (maxV - u)) * 0.2625).toFloat().coerceIn(0.7375f, 0.96f)
+            }
+        }
+    } else {
+        val safeG = g.coerceAtLeast(0.01)
+        val minV = (safeG * 0.6).coerceAtLeast(0.0)
+        val maxV = safeG * 1.4
+        return if (v <= safeG) {
+            if (safeG <= minV) 0.50f
+            else (((v - minV) / (safeG - minV)) * 0.50).toFloat().coerceIn(0.04f, 0.50f)
+        } else {
+            (0.50 + ((v - safeG) / (maxV - safeG)) * 0.50).toFloat().coerceIn(0.50f, 0.96f)
+        }
+    }
+}
+
+fun Category.label(): String = when (this) {
+    Category.TISSUE -> "抽纸"
+    Category.TOILET_PAPER -> "卷纸"
+    Category.KITCHEN_PAPER -> "厨房纸"
+    Category.WIPES -> "湿巾"
+    Category.MOIST_TOILET_PAPER -> "湿厕纸"
+    Category.TOOTHPASTE -> "牙膏"
+    Category.LAUNDRY -> "洗衣液"
+    Category.DISH_SOAP -> "洗洁精"
+    Category.OTHER -> "其他"
+}
+
+fun Category.defaultPurchaseUnit(): String = when (this) {
+    Category.TISSUE, Category.TOILET_PAPER, Category.KITCHEN_PAPER -> "提"
+    Category.WIPES, Category.MOIST_TOILET_PAPER -> "包"
+    Category.TOOTHPASTE -> "支"
+    Category.LAUNDRY, Category.DISH_SOAP -> "瓶"
+    Category.OTHER -> "件"
+}
+
+fun Category.defaultBasis(): CompareBasis = when (this) {
+    Category.TISSUE, Category.KITCHEN_PAPER -> CompareBasis.PER_100_PULLS
+    Category.TOILET_PAPER -> CompareBasis.PER_SQUARE_METER_SINGLE_LAYER
+    Category.WIPES, Category.MOIST_TOILET_PAPER -> CompareBasis.PER_PIECE
+    Category.TOOTHPASTE -> CompareBasis.PER_GRAM
+    Category.LAUNDRY, Category.DISH_SOAP -> CompareBasis.PER_ML
+    Category.OTHER -> CompareBasis.PER_GRAM
+}
+
+fun Category.placeholderIcon(): PcIconName = when (this) {
+    Category.TISSUE, Category.TOILET_PAPER, Category.KITCHEN_PAPER,
+    Category.WIPES, Category.MOIST_TOILET_PAPER -> PcIconName.STACK
+    Category.TOOTHPASTE -> PcIconName.SPARK
+    Category.LAUNDRY, Category.DISH_SOAP -> PcIconName.WAVE
+    Category.OTHER -> PcIconName.TAG
+}
+
+fun CompareBasis.label(): String = when (this) {
+    CompareBasis.PER_100_PULLS -> "每百抽"
+    CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "每㎡单层"
+    CompareBasis.PER_GRAM -> "每克"
+    CompareBasis.PER_ML -> "每毫升"
+    CompareBasis.PER_PIECE -> "每片"
+}
+
+fun CompareBasis.unitSuffix(): String = when (this) {
+    CompareBasis.PER_100_PULLS -> "/百抽"
+    CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "/㎡单层"
+    CompareBasis.PER_GRAM -> "/克"
+    CompareBasis.PER_ML -> "/毫升"
+    CompareBasis.PER_PIECE -> "/片"
+}
+
+fun Verdict.label(): String = when (this) {
+    Verdict.STOCK_UP -> "囤"
+    Verdict.BUY -> "买"
+    Verdict.WAIT -> "等"
+}
+
+fun EvidenceSummary.label(): String = when (this) {
+    EvidenceSummary.VERIFIED -> "已核"
+    EvidenceSummary.PARTIAL -> "部分已核"
+    EvidenceSummary.UNKNOWN -> "未知"
+}
+
+fun SpecField.label(): String = when (this) {
+    SpecField.LAYERS -> "层数"
+    SpecField.PULLS -> "抽数"
+    SpecField.PACKS -> "包数"
+    SpecField.PACKS_PER_UNIT -> "每提包数"
+    SpecField.QUANTITY -> "数量"
+    SpecField.LENGTH_MM -> "单张长"
+    SpecField.WIDTH_MM -> "单张宽"
+    SpecField.GRAMS -> "克数"
+    SpecField.MILLILITERS -> "毫升"
+    SpecField.PIECES -> "片数"
+}
