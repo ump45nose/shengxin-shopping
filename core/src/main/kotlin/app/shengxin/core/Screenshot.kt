@@ -28,12 +28,27 @@ fun parseScreenshot(lines: List<OcrLine>): ParsedQuote {
 }
 
 private const val paid = """实付|实际支付|到手价?|券后价?|补贴后价?"""
-private const val normal = """单品价|商品价|拼单价|秒杀价|价格|售价|原价|划线价"""
-private const val warning = """优惠|立减|红包|合计|共计|总计|省"""
-private val money = Regex("""($paid|$normal|$warning)?[:]?(-?¥|¥-)?(\d+(?:\.\d{1,2})?)(?![\d.])(元)?""")
+private const val normal = """单品价|商品价|拼单价|大促价|秒杀价|价格|售价|原价|划线价"""
+private const val warning = """优惠前|优惠|立减|红包|合计|共计|总计|省"""
+private val money = Regex("""(¥-?|-¥)?(\d+(?:\.\d{1,2})?)(?![\d.])(元)?""")
+private val paidLabel = Regex(paid)
+private val before = Regex("""($paid|$normal|$warning)[:|]*$""")
+private val after = Regex("""^[:|]*($paid|$normal|$warning)""")
 private val risk = Regex(warning)
 private val product = Regex("""\d+(?:抽|包|片|提|卷|层|克|毫升|kg|ml)""", RegexOption.IGNORE_CASE)
-private data class Candidate(val fen: Long, val rank: Int, val distance: Int, val nearbyRisk: Boolean)
+private data class Candidate(val fen: Long, val rank: Int, val explicitCurrency: Boolean, val distance: Int, val nearbyRisk: Boolean)
+
+// 同行标签优先。跨行只连接行尾和行首，避免把已有金额的标签借给旁边的价格。
+private fun priceLabel(rows: List<String>, index: Int, left: String, right: String): String? {
+    fun preceding(text: String?) = text?.let { before.find(it)?.groupValues?.get(1) }
+    fun following(text: String?) = text?.let { after.find(it)?.groupValues?.get(1) }
+    val sameRow = preceding(left) ?: following(right)
+    if (sameRow != null) return sameRow
+    val previous = rows.getOrNull(index - 1)?.takeUnless(money::containsMatchIn)
+    val next = rows.getOrNull(index + 1)?.takeUnless(money::containsMatchIn)
+    return (if (left.isEmpty()) preceding(previous) else null)
+        ?: (if (right.isEmpty()) following(next) else null)
+}
 
 private fun findPrice(rows: List<String>): Field<Long>? {
     val candidates = mutableListOf<Candidate>()
@@ -41,24 +56,28 @@ private fun findPrice(rows: List<String>): Field<Long>? {
     for ((index, row) in rows.withIndex()) {
         val adjacent = rows.subList(maxOf(0, index - 1), minOf(rows.size, index + 2))
         for (match in money.findAll(row)) {
-            val (label, symbol, number, yuan) = match.destructured
-            if (label.isEmpty() && symbol.isEmpty() && yuan.isEmpty()) continue
+            val (symbol, number, yuan) = match.destructured
+            val left = row.substring(0, match.range.first)
+            val right = row.substring(match.range.last + 1)
+            val label = priceLabel(rows, index, left, right)
+            if (symbol.isEmpty() && yuan.isEmpty() && (label == null || product.matchesAt(number + right, 0))) continue
             val fen = runCatching { BigDecimal(number).movePointRight(2).longValueExact() }.getOrNull() ?: continue
-            val prefix = row.substring(0, match.range.first)
             val rank = when {
-                '-' in symbol || prefix.endsWith("-") || risk.matches(label) -> 0
-                Regex(paid).matches(label) -> 4
-                label == "单品价" || label == "商品价" -> 3
-                label == "秒杀价" || label == "拼单价" -> 2
-                label == "原价" || label == "划线价" || risk.containsMatchIn(prefix) -> 0
+                '-' in symbol || left.endsWith("-") || risk.matches(label.orEmpty()) -> 0
+                label == "原价" || label == "划线价" -> 0
+                paidLabel.matches(label.orEmpty()) -> 4
+                label == "单品价" || label == "商品价" || label == "秒杀价" -> 3
+                label != null -> 2
                 symbol.isNotEmpty() -> 1
                 else -> 0
             }
             val distance = products.minOfOrNull { kotlin.math.abs(it - index) } ?: 0
-            candidates += Candidate(fen, rank, distance, adjacent.any(risk::containsMatchIn))
+            candidates += Candidate(fen, rank, symbol.isNotEmpty() || yuan.isNotEmpty(), distance, adjacent.any(risk::containsMatchIn))
         }
     }
-    val best = candidates.sortedWith(compareByDescending<Candidate> { it.rank }.thenBy { it.distance }).firstOrNull()
+    // 同一标签两侧都有数字时优先带货币单位的候选，仍需复核。
+    val best = candidates.minWithOrNull(compareByDescending<Candidate> { it.rank }
+        .thenByDescending { it.explicitCurrency }.thenBy { it.distance })
         ?: return null
     val ambiguous = candidates.filter { best.rank != 4 || it.rank == 4 }.any { it.fen != best.fen }
     val reason = when {

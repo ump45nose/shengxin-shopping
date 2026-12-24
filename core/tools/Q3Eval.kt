@@ -22,7 +22,8 @@ fun main(args: Array<String>) {
         (expected - actual).abs() < "0.000001".toBigDecimal() -> "对"
         else -> "错"
     }
-    println("样本 | 提取元 | 实付 | 规格 | 每百抽 | 价格可疑 | 规格可疑 | 不符字段")
+    println("样本 | 提取元 | 页面价 | 实付 | 规格 | 每百抽 | 价格可疑 | 规格可疑 | 不符字段")
+    val silentErrors = mutableListOf<String>()
     for (entry in read("labels.json").asJsonArray) {
         val label = entry.asJsonObject
         val id = label["id"].asString
@@ -31,6 +32,8 @@ fun main(args: Array<String>) {
         val price = result.price
         val actual = price?.value?.let { BigDecimal.valueOf(it, 2) }
         val expected = label["paid_yuan"].takeUnless { it.isJsonNull }?.asBigDecimal
+        val displayed = label["displayed_price_yuan"].takeUnless { it.isJsonNull }?.asBigDecimal
+        if (price?.suspicious == false && score(expected ?: displayed, actual) == "错") silentErrors += id
         val unit = label["unit_price"].takeUnless { it.isJsonNull }?.asJsonObject
             ?.get("yuan_per_pull")?.asBigDecimal?.movePointRight(2)
         val calculated = price?.let {
@@ -53,10 +56,11 @@ fun main(args: Array<String>) {
             observed != value.asInt
         }
         val flags = result.spec.filterValues { it.suspicious }.keys.map { it.name }
-        println(listOf(id, actual ?: "缺", score(expected, actual),
+        println(listOf(id, actual ?: "缺", score(displayed, actual), score(expected, actual),
             "${fields.size - mismatches.size}/${fields.size}", score(unit, calculated),
             if (price == null || price.suspicious) "是" else "否",
             flags.joinToString(",").ifEmpty { "—" },
             mismatches.joinToString(",") { it.key }.ifEmpty { "—" }).joinToString(" | "))
     }
+    check(silentErrors.isEmpty()) { "错价未标可疑：$silentErrors" }
 }

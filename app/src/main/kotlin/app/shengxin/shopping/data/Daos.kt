@@ -86,3 +86,21 @@ interface LocalQuoteMediaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: LocalQuoteMediaEntity)
 }
+
+@Dao
+interface LocalQuoteDraftDao {
+    @Query("SELECT * FROM local_quote_drafts")
+    fun observeAll(): Flow<List<LocalQuoteDraftEntity>>
+
+    @Query("SELECT * FROM local_quote_drafts WHERE itemId = :itemId LIMIT 1")
+    fun observeByItem(itemId: String): Flow<LocalQuoteDraftEntity?>
+
+    @Query("SELECT * FROM local_quote_drafts WHERE itemId = :itemId LIMIT 1")
+    suspend fun getByItem(itemId: String): LocalQuoteDraftEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LocalQuoteDraftEntity)
+
+    @Query("DELETE FROM local_quote_drafts WHERE itemId = :itemId")
+    suspend fun deleteByItem(itemId: String)
+}

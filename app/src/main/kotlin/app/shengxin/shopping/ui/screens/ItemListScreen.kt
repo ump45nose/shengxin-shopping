@@ -17,11 +17,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -199,12 +201,32 @@ fun ItemSummaryRow(
                 SummarySubline(summary = summary)
             }
 
-            Text(
-                text = "—",
-                fontFamily = PaperTokens.UiFont,
-                fontSize = 13.sp,
-                color = PaperTokens.MutedForeground,
-            )
+            if (summary.hasPendingDraft) {
+                Box(
+                    modifier = Modifier
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                        .background(PaperTokens.Warning.copy(alpha = 0.14f))
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "待确认",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        lineHeight = 14.sp,
+                        color = PaperTokens.Warning,
+                    )
+                }
+            } else {
+                Text(
+                    text = "—",
+                    fontFamily = PaperTokens.UiFont,
+                    fontSize = 13.sp,
+                    color = PaperTokens.MutedForeground,
+                )
+            }
         }
         if (isLast) {
             HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)

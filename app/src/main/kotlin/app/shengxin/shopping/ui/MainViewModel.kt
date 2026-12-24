@@ -9,11 +9,15 @@ import app.shengxin.core.CompareBasis
 import app.shengxin.core.OcrLine
 import app.shengxin.core.ParsedQuote
 import app.shengxin.core.Spec
+import app.shengxin.core.SpecField
+import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.parseScreenshot
+import app.shengxin.core.unitPrice
 import app.shengxin.shopping.ShengxinApp
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.isAutoConfirmable
 import app.shengxin.shopping.share.OcrEngine
 import app.shengxin.shopping.share.QaScreenRoute
 import app.shengxin.shopping.share.ShareIntentParser
@@ -42,8 +46,6 @@ sealed interface AppScreen {
     data class ItemDetail(
         val itemId: String,
         val useAlternate: Boolean = false,
-        val incomingParse: ParsedQuote? = null,
-        val incomingQuoteId: String? = null,
         val focusToken: Int = 0,
     ) : AppScreen
 
@@ -117,13 +119,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchProductSlot(useAlternate: Boolean) {
         val current = _uiState.value.screen as? AppScreen.ItemDetail ?: return
+        if (current.useAlternate == useAlternate) return
         detailRequest.value = current.itemId to useAlternate
         _uiState.update {
             it.copy(
                 screen = current.copy(
                     useAlternate = useAlternate,
-                    incomingParse = null,
-                    incomingQuoteId = null,
                 )
             )
         }
@@ -214,6 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pending = _uiState.value.pendingShare ?: return
         if (pending.isRecognizing) return
         viewModelScope.launch {
+            val item = repository.getItem(itemId) ?: return@launch
             val product = repository.ensureProductForSlot(itemId, useAlternate = false) ?: return@launch
             val existingQuote = repository.getLatestQuote(itemId, product.id)
             val parsed = pending.parsed ?: ParsedQuote(price = null, spec = emptyMap(), link = pending.link)
@@ -225,29 +227,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 existingQuote != null &&
                 existingQuote.priceFen > 0L
 
-            val quote = if (linkOnlyShare) {
-                repository.saveQuote(
-                    itemId = itemId,
-                    productId = product.id,
-                    priceFen = existingQuote!!.priceFen,
-                    spec = existingQuote.spec,
-                    store = pending.storeHint ?: existingQuote.store,
-                    link = incomingLink,
-                    screenshotPath = null,
-                    croppedProductImagePath = null,
-                    existingQuoteId = existingQuote.id,
-                )
-            } else {
-                repository.saveQuote(
-                    itemId = itemId,
-                    productId = product.id,
-                    priceFen = parsed.price?.value ?: 0L,
-                    spec = Spec.from(parsed.spec),
-                    store = pending.storeHint,
-                    link = incomingLink ?: existingQuote?.link,
-                    screenshotPath = pending.screenshotPath,
-                    croppedProductImagePath = pending.thumbnailPath,
-                )
+            when {
+                linkOnlyShare -> {
+                    repository.saveQuote(
+                        itemId = itemId,
+                        productId = product.id,
+                        priceFen = existingQuote!!.priceFen,
+                        spec = existingQuote.spec,
+                        store = pending.storeHint ?: existingQuote.store,
+                        link = incomingLink,
+                        screenshotPath = null,
+                        croppedProductImagePath = null,
+                        existingQuoteId = existingQuote.id,
+                    )
+                }
+                isAutoConfirmable(parsed, item.basis) -> {
+                    repository.discardDraft(itemId)
+                    repository.saveQuote(
+                        itemId = itemId,
+                        productId = product.id,
+                        priceFen = parsed.price!!.value,
+                        spec = Spec.from(parsed.spec),
+                        store = pending.storeHint,
+                        link = incomingLink ?: existingQuote?.link,
+                        screenshotPath = pending.screenshotPath,
+                        croppedProductImagePath = pending.thumbnailPath,
+                    )
+                }
+                else -> {
+                    // 未齐全或存在可疑项时只写本机草稿表，不写入同步报价表
+                    repository.saveDraft(
+                        itemId = itemId,
+                        productId = product.id,
+                        priceFen = parsed.price?.value,
+                        priceSuspicious = parsed.price?.suspicious == true,
+                        priceSuspiciousReason = parsed.price?.reason,
+                        spec = Spec.from(parsed.spec),
+                        bundleSuspicious = parsed.spec[SpecField.QUANTITY]?.suspicious == true,
+                        store = pending.storeHint,
+                        link = incomingLink,
+                        screenshotPath = pending.screenshotPath,
+                        thumbnailPath = pending.thumbnailPath,
+                    )
+                }
             }
             focusCounter += 1
             detailRequest.value = itemId to false
@@ -256,8 +278,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     screen = AppScreen.ItemDetail(
                         itemId = itemId,
                         useAlternate = false,
-                        incomingParse = if (linkOnlyShare) null else parsed,
-                        incomingQuoteId = quote.id,
                         focusToken = focusCounter,
                     ),
                     pendingShare = null,
@@ -325,6 +345,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateDraft(
+        itemId: String,
+        priceFen: Long?,
+        priceSuspicious: Boolean,
+        spec: Spec,
+        bundleSuspicious: Boolean,
+    ) {
+        viewModelScope.launch {
+            repository.updateDraft(
+                itemId = itemId,
+                priceFen = priceFen,
+                priceSuspicious = priceSuspicious,
+                spec = spec,
+                bundleSuspicious = bundleSuspicious,
+            )
+        }
+    }
+
+    fun confirmDraft(
+        itemId: String,
+        priceFen: Long,
+        spec: Spec,
+        store: String?,
+        link: String?,
+    ) {
+        viewModelScope.launch {
+            val item = repository.getItem(itemId) ?: return@launch
+            if (priceFen <= 0L || unitPrice(priceFen, spec, item.basis) !is UnitPriceResult.Ok) return@launch
+            repository.promoteDraft(
+                itemId = itemId,
+                priceFen = priceFen,
+                spec = spec,
+                store = store,
+                link = link,
+            )
+        }
+    }
+
+    fun discardDraft(itemId: String) {
+        viewModelScope.launch {
+            repository.discardDraft(itemId)
+            focusCounter += 1
+            _uiState.update { state ->
+                val current = state.screen as? AppScreen.ItemDetail
+                if (current != null && current.itemId == itemId) {
+                    state.copy(screen = current.copy(focusToken = focusCounter))
+                } else {
+                    state
+                }
+            }
+            showToast("已放弃草稿")
+        }
+    }
+
     fun saveQuoteEdit(
         itemId: String,
         useAlternate: Boolean,
@@ -336,6 +410,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         screenshotPath: String?,
     ) {
         viewModelScope.launch {
+            val item = repository.getItem(itemId) ?: return@launch
+            if (priceFen <= 0L || unitPrice(priceFen, spec, item.basis) !is UnitPriceResult.Ok) return@launch
             val product = repository.ensureProductForSlot(itemId, useAlternate) ?: return@launch
             repository.saveQuote(
                 itemId = itemId,

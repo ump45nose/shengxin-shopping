@@ -6,6 +6,7 @@ import app.shengxin.core.CompareBasis
 import app.shengxin.core.Evidence
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Item
+import app.shengxin.core.ParsedQuote
 import app.shengxin.core.PriceLines
 import app.shengxin.core.Product
 import app.shengxin.core.Purchase
@@ -21,9 +22,17 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 const val LOCAL_FAMILY_ID = "local"
 const val LOCAL_NICKNAME = "我"
+
+fun isAutoConfirmable(parsed: ParsedQuote, basis: CompareBasis): Boolean {
+    val price = parsed.price ?: return false
+    if (price.value <= 0L || price.suspicious) return false
+    if (parsed.spec.values.any { it.suspicious }) return false
+    return unitPrice(price.value, Spec.from(parsed.spec), basis) is UnitPriceResult.Ok
+}
 
 data class ItemSummary(
     val item: Item,
@@ -33,15 +42,18 @@ data class ItemSummary(
     val unitPrice: BigDecimal?,
     val verdict: Verdict?,
     val evidenceSummary: EvidenceSummary,
+    val hasPendingDraft: Boolean = false,
 )
 
 data class ItemDetailData(
     val item: Item,
+    val useAlternate: Boolean = false,
     val preferredProduct: Product?,
     val alternateProduct: Product?,
     val activeProduct: Product?,
     val latestQuote: Quote?,
     val screenshotPath: String?,
+    val pendingDraft: QuoteDraft? = null,
     val evidence: List<Evidence>,
     val evidenceSummary: EvidenceSummary,
     val purchases: List<Purchase>,
@@ -50,40 +62,46 @@ data class ItemDetailData(
 
 class ShengxinRepository(private val db: ShengxinDatabase) {
 
-    fun observeItemSummaries(): Flow<List<ItemSummary>> = combine(
-        db.itemDao().observeActive(),
-        db.productDao().observeActive(),
-        db.quoteDao().observeActive(),
-        db.evidenceDao().observeActive(),
-        db.purchaseDao().observeActive(),
-    ) { itemEntities, productEntities, quoteEntities, evidenceEntities, purchaseEntities ->
-        val products = productEntities.associate { it.id to it.toCore() }
-        val quotesByItem = quoteEntities.map { it.toCore() }.groupBy { it.itemId }
-        val evidenceByProduct = evidenceEntities.map { it.toCore() }.groupBy { it.productId }
-        val purchasesByItem = purchaseEntities.map { it.toCore() }.groupBy { it.itemId }
+    fun observeItemSummaries(): Flow<List<ItemSummary>> {
+        val coreFlow = combine(
+            db.itemDao().observeActive(),
+            db.productDao().observeActive(),
+            db.quoteDao().observeActive(),
+            db.evidenceDao().observeActive(),
+            db.purchaseDao().observeActive(),
+        ) { itemEntities, productEntities, quoteEntities, evidenceEntities, purchaseEntities ->
+            val products = productEntities.associate { it.id to it.toCore() }
+            val quotesByItem = quoteEntities.map { it.toCore() }.groupBy { it.itemId }
+            val evidenceByProduct = evidenceEntities.map { it.toCore() }.groupBy { it.productId }
+            val purchasesByItem = purchaseEntities.map { it.toCore() }.groupBy { it.itemId }
 
-        itemEntities.map { entity ->
-            val item = entity.toCore()
-            val product = item.preferredProductId?.let(products::get)
-            val itemQuotes = quotesByItem[item.id].orEmpty()
-            val latestQuote = itemQuotes.firstOrNull { it.productId == item.preferredProductId }
-                ?: itemQuotes.firstOrNull()
-            val lines = priceLines(item.manualGood, item.manualUsual, purchasesByItem[item.id].orEmpty())
-            val okPrice = latestQuote
-                ?.takeIf { it.priceFen > 0 }
-                ?.let { unitPrice(it.priceFen, it.spec, item.basis) as? UnitPriceResult.Ok }
-                ?.value
-            val itemVerdict = okPrice?.let { verdict(it, lines.goodLine, lines.usual) }
-            val summary = aggregate(product?.id?.let(evidenceByProduct::get).orEmpty())
-            ItemSummary(
-                item = item,
-                preferredProduct = product,
-                latestQuote = latestQuote,
-                priceLines = lines,
-                unitPrice = okPrice,
-                verdict = itemVerdict,
-                evidenceSummary = summary,
-            )
+            itemEntities.map { entity ->
+                val item = entity.toCore()
+                val product = item.preferredProductId?.let(products::get)
+                val itemQuotes = quotesByItem[item.id].orEmpty()
+                val latestQuote = itemQuotes.firstOrNull { it.productId == item.preferredProductId }
+                    ?: itemQuotes.firstOrNull()
+                val lines = priceLines(item.manualGood, item.manualUsual, purchasesByItem[item.id].orEmpty())
+                val okPrice = latestQuote
+                    ?.takeIf { it.priceFen > 0 }
+                    ?.let { unitPrice(it.priceFen, it.spec, item.basis) as? UnitPriceResult.Ok }
+                    ?.value
+                val itemVerdict = okPrice?.let { verdict(it, lines.goodLine, lines.usual) }
+                val summary = aggregate(product?.id?.let(evidenceByProduct::get).orEmpty())
+                ItemSummary(
+                    item = item,
+                    preferredProduct = product,
+                    latestQuote = latestQuote,
+                    priceLines = lines,
+                    unitPrice = okPrice,
+                    verdict = itemVerdict,
+                    evidenceSummary = summary,
+                )
+            }
+        }
+        return combine(coreFlow, db.localQuoteDraftDao().observeAll()) { summaries, drafts ->
+            val draftItems = drafts.map { it.itemId }.toSet()
+            summaries.map { it.copy(hasPendingDraft = it.item.id in draftItems) }
         }
     }
 
@@ -111,11 +129,13 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             val lines = priceLines(item.manualGood, item.manualUsual, purchases)
             ItemDetailData(
                 item = item,
+                useAlternate = useAlternate,
                 preferredProduct = preferred,
                 alternateProduct = alternate,
                 activeProduct = activeProduct,
                 latestQuote = latestQuote,
                 screenshotPath = null,
+                pendingDraft = null,
                 evidence = evidence,
                 evidenceSummary = aggregate(evidence),
                 purchases = purchases,
@@ -123,10 +143,20 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             )
         }
 
-        return combine(coreFlow, db.localQuoteMediaDao().observeAll()) { detail, mediaList ->
+        return combine(
+            coreFlow,
+            db.localQuoteMediaDao().observeAll(),
+            db.localQuoteDraftDao().observeByItem(itemId),
+        ) { detail, mediaList, draftEntity ->
             if (detail == null) return@combine null
             val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
-            detail.copy(screenshotPath = detail.latestQuote?.id?.let(mediaMap::get))
+            val draft = draftEntity?.toDomain()?.takeIf {
+                !detail.useAlternate && (detail.activeProduct == null || it.productId == detail.activeProduct.id)
+            }
+            detail.copy(
+                screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
+                pendingDraft = draft,
+            )
         }
     }
 
@@ -214,13 +244,16 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
 
     suspend fun deleteItem(itemId: String, updatedBy: String = LOCAL_NICKNAME) {
         val existing = db.itemDao().getById(itemId)?.toCore() ?: return
-        db.itemDao().upsert(
-            existing.copy(
-                deleted = true,
-                clientModifiedAt = Instant.now(),
-                updatedBy = updatedBy,
-            ).toEntity()
-        )
+        db.withTransaction {
+            db.localQuoteDraftDao().deleteByItem(itemId)
+            db.itemDao().upsert(
+                existing.copy(
+                    deleted = true,
+                    clientModifiedAt = Instant.now(),
+                    updatedBy = updatedBy,
+                ).toEntity()
+            )
+        }
     }
 
     suspend fun ensureProductForSlot(itemId: String, useAlternate: Boolean): Product? {
@@ -311,6 +344,108 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
                     )
                 }
             }
+        }
+        return quote
+    }
+
+    suspend fun saveDraft(
+        itemId: String,
+        productId: String,
+        priceFen: Long?,
+        priceSuspicious: Boolean,
+        priceSuspiciousReason: String?,
+        spec: Spec,
+        bundleSuspicious: Boolean,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
+        thumbnailPath: String?,
+    ): QuoteDraft {
+        val draft = QuoteDraft(
+            itemId = itemId,
+            productId = productId,
+            priceFen = priceFen?.takeIf { it > 0L },
+            priceSuspicious = priceSuspicious,
+            priceSuspiciousReason = priceSuspiciousReason,
+            spec = spec,
+            bundleSuspicious = bundleSuspicious,
+            store = store?.takeIf { it.isNotBlank() },
+            link = link?.takeIf { it.isNotBlank() },
+            screenshotPath = screenshotPath,
+            thumbnailPath = thumbnailPath,
+            createdAt = Instant.now().truncatedTo(ChronoUnit.MILLIS),
+        )
+        db.localQuoteDraftDao().upsert(draft.toEntity())
+        return draft
+    }
+
+    suspend fun updateDraft(
+        itemId: String,
+        priceFen: Long?,
+        priceSuspicious: Boolean,
+        spec: Spec,
+        bundleSuspicious: Boolean,
+    ): QuoteDraft? {
+        val existing = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
+        val updated = existing.copy(
+            priceFen = priceFen?.takeIf { it > 0L },
+            priceSuspicious = priceSuspicious,
+            priceSuspiciousReason = if (priceSuspicious) existing.priceSuspiciousReason else null,
+            spec = spec,
+            bundleSuspicious = bundleSuspicious,
+        )
+        db.localQuoteDraftDao().upsert(updated.toEntity())
+        return updated
+    }
+
+    suspend fun discardDraft(itemId: String) {
+        db.localQuoteDraftDao().deleteByItem(itemId)
+    }
+
+    suspend fun promoteDraft(
+        itemId: String,
+        priceFen: Long,
+        spec: Spec,
+        store: String?,
+        link: String?,
+        updatedBy: String = LOCAL_NICKNAME,
+    ): Quote? {
+        if (priceFen <= 0L) return null
+        val draft = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
+        val existingQuote = db.quoteDao().getLatestByItemAndProduct(itemId, draft.productId)?.toCore()
+        val now = Instant.now()
+        val quote = Quote(
+            familyId = LOCAL_FAMILY_ID,
+            clientModifiedAt = now,
+            serverSeq = null,
+            updatedBy = updatedBy,
+            itemId = itemId,
+            productId = draft.productId,
+            priceFen = priceFen.coerceAtLeast(0L),
+            spec = spec,
+            store = store?.takeIf { it.isNotBlank() } ?: draft.store,
+            link = link?.takeIf { it.isNotBlank() } ?: draft.link ?: existingQuote?.link,
+            quotedAt = now,
+            recordedBy = updatedBy,
+        )
+        db.withTransaction {
+            db.quoteDao().upsert(quote.toEntity())
+            if (draft.screenshotPath != null) {
+                db.localQuoteMediaDao().upsert(LocalQuoteMediaEntity(quote.id, draft.screenshotPath))
+            }
+            if (draft.thumbnailPath != null) {
+                val product = db.productDao().getById(draft.productId)?.toCore()
+                if (product != null && product.image == null) {
+                    db.productDao().upsert(
+                        product.copy(
+                            image = draft.thumbnailPath,
+                            clientModifiedAt = now,
+                            updatedBy = updatedBy,
+                        ).toEntity()
+                    )
+                }
+            }
+            db.localQuoteDraftDao().deleteByItem(itemId)
         }
         return quote
     }

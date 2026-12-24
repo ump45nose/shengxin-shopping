@@ -189,8 +189,12 @@ fun PaperAlertBanner(
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
 ) {
-    Row(
+    val hasButtons = (actionLabel != null && onAction != null) ||
+        (secondaryActionLabel != null && onSecondaryAction != null)
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(PaperTokens.RadiusMd))
@@ -201,37 +205,71 @@ fun PaperAlertBanner(
                 shape = RoundedCornerShape(PaperTokens.RadiusMd),
             )
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        PcIcon(
-            name = PcIconName.WARNING,
-            size = 18.dp,
-            tint = PaperTokens.Destructive,
-        )
-        Text(
-            text = message,
-            modifier = Modifier.weight(1f),
-            fontFamily = PaperTokens.UiFont,
-            fontSize = 14.sp,
-            lineHeight = 19.sp,
-            color = PaperTokens.Destructive,
-        )
-        if (actionLabel != null && onAction != null) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(PaperTokens.RadiusSm))
-                    .background(PaperTokens.Destructive.copy(alpha = 0.12f))
-                    .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            PcIcon(
+                name = PcIconName.WARNING,
+                size = 18.dp,
+                tint = PaperTokens.Destructive,
+            )
+            Text(
+                text = message,
+                modifier = Modifier.weight(1f),
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                color = PaperTokens.Destructive,
+            )
+        }
+        if (hasButtons) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = actionLabel,
-                    fontFamily = PaperTokens.UiFont,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
-                    color = PaperTokens.Destructive,
-                )
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                            .border(
+                                width = 1.dp,
+                                color = PaperTokens.Destructive.copy(alpha = 0.30f),
+                                shape = RoundedCornerShape(PaperTokens.RadiusSm),
+                            )
+                            .clickable(role = Role.Button, onClick = onSecondaryAction)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = secondaryActionLabel,
+                            fontFamily = PaperTokens.UiFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = PaperTokens.Destructive,
+                        )
+                    }
+                }
+                if (actionLabel != null && onAction != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                            .background(PaperTokens.Destructive.copy(alpha = 0.14f))
+                            .clickable(role = Role.Button, onClick = onAction)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            fontFamily = PaperTokens.UiFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = PaperTokens.Destructive,
+                        )
+                    }
+                }
             }
         }
     }

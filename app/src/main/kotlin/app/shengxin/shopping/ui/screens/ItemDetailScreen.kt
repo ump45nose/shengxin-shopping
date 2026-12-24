@@ -62,7 +62,6 @@ import app.shengxin.core.CompareBasis
 import app.shengxin.core.Evidence
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
-import app.shengxin.core.ParsedQuote
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
@@ -98,8 +97,6 @@ import kotlin.math.roundToInt
 @Composable
 fun ItemDetailScreen(
     detail: ItemDetailData,
-    useAlternate: Boolean,
-    incomingParse: ParsedQuote?,
     focusToken: Int,
     isQaMode: Boolean = false,
     onBack: () -> Unit,
@@ -108,6 +105,19 @@ fun ItemDetailScreen(
     onDeleteItem: () -> Unit,
     onCopyLink: (String) -> Unit,
     onOpenLink: (String) -> Unit,
+    onUpdateDraft: (
+        priceFen: Long?,
+        priceSuspicious: Boolean,
+        spec: Spec,
+        bundleSuspicious: Boolean,
+    ) -> Unit,
+    onConfirmDraft: (
+        priceFen: Long,
+        spec: Spec,
+        store: String?,
+        link: String?,
+    ) -> Unit,
+    onDiscardDraft: () -> Unit,
     onSaveQuoteEdit: (
         existingQuoteId: String?,
         priceFen: Long,
@@ -119,44 +129,70 @@ fun ItemDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     val item = detail.item
-    val quote = detail.latestQuote
-    val stateKey = "${item.id}_${useAlternate}_${focusToken}"
-    var activeQuoteId by remember(stateKey) { mutableStateOf(quote?.id) }
-    LaunchedEffect(quote?.id) {
-        if (quote?.id != null && activeQuoteId == null) {
-            activeQuoteId = quote.id
-        }
-    }
+    val useAlternate = detail.useAlternate
+    val formalQuote = detail.latestQuote
+    val activeDraft = detail.pendingDraft
+    val draftTimestamp = activeDraft?.createdAt?.toEpochMilli() ?: 0L
+    val stateKey = "${item.id}_${useAlternate}_${draftTimestamp}_${focusToken}"
 
+    var activeQuoteId by remember(stateKey) { mutableStateOf(formalQuote?.id) }
+
+    val initialSpec = activeDraft?.spec ?: formalQuote?.spec
     var priceText by remember(stateKey) {
         val initial = when {
-            incomingParse != null -> incomingParse.price?.value?.let(::formatFenToYuan).orEmpty()
-            quote != null && quote.priceFen > 0L -> formatFenToYuan(quote.priceFen)
+            activeDraft != null -> activeDraft.priceFen?.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
+            formalQuote != null && formalQuote.priceFen > 0L -> formatFenToYuan(formalQuote.priceFen)
             else -> ""
         }
         mutableStateOf(initial)
     }
-    var layersText by remember(stateKey) { mutableStateOf(quote?.spec?.layers?.toString().orEmpty()) }
-    var pullsText by remember(stateKey) { mutableStateOf(quote?.spec?.pulls?.toString().orEmpty()) }
-    var packsText by remember(stateKey) { mutableStateOf(quote?.spec?.packs?.toString().orEmpty()) }
-    var packsPerUnitText by remember(stateKey) { mutableStateOf(quote?.spec?.packsPerUnit?.toString().orEmpty()) }
+    var layersText by remember(stateKey) { mutableStateOf(initialSpec?.layers?.toString().orEmpty()) }
+    var pullsText by remember(stateKey) { mutableStateOf(initialSpec?.pulls?.toString().orEmpty()) }
+    var packsText by remember(stateKey) { mutableStateOf(initialSpec?.packs?.toString().orEmpty()) }
+    var packsPerUnitText by remember(stateKey) { mutableStateOf(initialSpec?.packsPerUnit?.toString().orEmpty()) }
     var quantityText by remember(stateKey) {
-        mutableStateOf(quote?.spec?.quantity?.takeIf { it > 1 || incomingParse?.spec?.get(SpecField.QUANTITY)?.suspicious == true }?.toString().orEmpty())
+        mutableStateOf(
+            initialSpec?.quantity?.takeIf { it > 1 || activeDraft?.bundleSuspicious == true }?.toString().orEmpty()
+        )
     }
-    var lengthMmText by remember(stateKey) { mutableStateOf(quote?.spec?.lengthMm?.toString().orEmpty()) }
-    var widthMmText by remember(stateKey) { mutableStateOf(quote?.spec?.widthMm?.toString().orEmpty()) }
-    var gramsText by remember(stateKey) { mutableStateOf(quote?.spec?.grams?.toString().orEmpty()) }
-    var mlText by remember(stateKey) { mutableStateOf(quote?.spec?.milliliters?.toString().orEmpty()) }
-    var piecesText by remember(stateKey) { mutableStateOf(quote?.spec?.pieces?.toString().orEmpty()) }
+    var lengthMmText by remember(stateKey) { mutableStateOf(initialSpec?.lengthMm?.toString().orEmpty()) }
+    var widthMmText by remember(stateKey) { mutableStateOf(initialSpec?.widthMm?.toString().orEmpty()) }
+    var gramsText by remember(stateKey) { mutableStateOf(initialSpec?.grams?.toString().orEmpty()) }
+    var mlText by remember(stateKey) { mutableStateOf(initialSpec?.milliliters?.toString().orEmpty()) }
+    var piecesText by remember(stateKey) { mutableStateOf(initialSpec?.pieces?.toString().orEmpty()) }
 
     var priceSuspicious by remember(stateKey) {
-        mutableStateOf(incomingParse?.price?.suspicious == true)
+        mutableStateOf(activeDraft?.priceSuspicious == true)
     }
-    val priceSuspiciousReason = remember(stateKey) { incomingParse?.price?.reason }
+    val priceSuspiciousReason = remember(stateKey) { activeDraft?.priceSuspiciousReason }
     var bundleSuspicious by remember(stateKey) {
-        mutableStateOf(incomingParse?.spec?.get(SpecField.QUANTITY)?.suspicious == true)
+        mutableStateOf(activeDraft?.bundleSuspicious == true)
     }
     var userEdited by remember(stateKey) { mutableStateOf(false) }
+
+    // 草稿确认写入新 Quote 时，local_quote_drafts 与 quotes 两个 Room Flow 可能先后触发；
+    // 当正式报价切换到新 id 且用户未手动输入时，同步表单字段到新正式报价。
+    LaunchedEffect(formalQuote?.id, activeDraft?.createdAt) {
+        if (activeDraft != null || formalQuote == null) return@LaunchedEffect
+        if (activeQuoteId != formalQuote.id) {
+            activeQuoteId = formalQuote.id
+            if (!userEdited) {
+                priceText = formalQuote.priceFen.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
+                layersText = formalQuote.spec.layers?.toString().orEmpty()
+                pullsText = formalQuote.spec.pulls?.toString().orEmpty()
+                packsText = formalQuote.spec.packs?.toString().orEmpty()
+                packsPerUnitText = formalQuote.spec.packsPerUnit?.toString().orEmpty()
+                quantityText = formalQuote.spec.quantity?.takeIf { it > 1 }?.toString().orEmpty()
+                lengthMmText = formalQuote.spec.lengthMm?.toString().orEmpty()
+                widthMmText = formalQuote.spec.widthMm?.toString().orEmpty()
+                gramsText = formalQuote.spec.grams?.toString().orEmpty()
+                mlText = formalQuote.spec.milliliters?.toString().orEmpty()
+                piecesText = formalQuote.spec.pieces?.toString().orEmpty()
+                priceSuspicious = false
+                bundleSuspicious = false
+            }
+        }
+    }
 
     val currentSpec = remember(
         layersText, pullsText, packsText, packsPerUnitText, quantityText,
@@ -184,53 +220,68 @@ fun ItemDetailScreen(
 
     val goodLine = detail.priceLines.goodLine
     val usual = detail.priceLines.usual
-    val computedVerdict = if (okUnitPrice != null && !priceSuspicious) {
-        verdict(okUnitPrice.value, goodLine, usual)
-    } else {
-        null
-    }
 
-    val fromShareOrEdit = incomingParse != null || userEdited
-    val showPriceError = (fromShareOrEdit && !validPrice) || priceSuspicious
+    // 草稿尚未确认或未填完时，结论与单位价按上一条正式报价显示，不被未确认草稿覆盖
+    val formalOkPrice = formalQuote
+        ?.takeIf { it.priceFen > 0L }
+        ?.let { unitPrice(it.priceFen, it.spec, item.basis) as? UnitPriceResult.Ok }
+        ?.value
+    val heroUnitPrice = if (activeDraft != null) formalOkPrice else okUnitPrice?.value
+    val heroVerdict = heroUnitPrice?.let { verdict(it, goodLine, usual) }
+
+    val fromDraftOrEdit = activeDraft != null || userEdited
+    val showPriceError = (fromDraftOrEdit && !validPrice) || priceSuspicious
     val showBundleRow = packsPerUnitText.isNotEmpty() ||
         (quantityText.toIntOrNull() ?: 0) > 1 ||
         bundleSuspicious
     val showBundlePerUnitError = bundleSuspicious && packsPerUnitText.toIntOrNull() == null && packsText.toIntOrNull() == null
 
+    val canConfirmDraft = activeDraft != null && validPrice && missingFields.isEmpty() && !showBundlePerUnitError
+
     val alertMessage = buildDetailAlertMessage(
-        showPriceMissing = fromShareOrEdit && !validPrice,
+        hasDraft = activeDraft != null,
+        showPriceMissing = fromDraftOrEdit && !validPrice,
         priceSuspicious = priceSuspicious,
         priceSuspiciousReason = priceSuspiciousReason,
-        missingFields = if (fromShareOrEdit) missingFields else emptySet(),
+        missingFields = if (fromDraftOrEdit) missingFields else emptySet(),
         bundleSuspicious = showBundlePerUnitError,
     )
 
     val priceFocusRequester = remember(stateKey) { FocusRequester() }
     LaunchedEffect(stateKey) {
-        if (!isQaMode && incomingParse != null && (!validPrice || priceSuspicious)) {
+        if (!isQaMode && activeDraft != null && (!validPrice || priceSuspicious)) {
             delay(150)
             runCatching { priceFocusRequester.requestFocus() }
         }
     }
 
-    // 实时落库防抖：用户改价格或规格后立即持久化到 Room（满足 C2.5）
-    LaunchedEffect(userEdited, priceFen, currentSpec) {
-        if (!isQaMode && userEdited) {
-            delay(160)
+    // 草稿仅在价格与规格齐全且不可疑后升级为正式 Quote；否则仅更新本机草稿表
+    LaunchedEffect(userEdited, priceFen, currentSpec, priceSuspicious, bundleSuspicious, draftTimestamp) {
+        if (isQaMode || !userEdited) return@LaunchedEffect
+        if (activeDraft != null) {
+            delay(250)
+            if (validPrice && missingFields.isEmpty() && !priceSuspicious && !showBundlePerUnitError) {
+                onConfirmDraft(priceFen!!, currentSpec, activeDraft.store, activeDraft.link)
+            } else {
+                onUpdateDraft(priceFen, priceSuspicious, currentSpec, bundleSuspicious)
+            }
+        } else if (validPrice && missingFields.isEmpty()) {
+            delay(200)
             onSaveQuoteEdit(
-                activeQuoteId ?: quote?.id,
-                priceFen ?: 0L,
+                activeQuoteId ?: formalQuote?.id,
+                priceFen!!,
                 currentSpec,
-                quote?.store,
-                quote?.link,
+                formalQuote?.store,
+                formalQuote?.link,
                 detail.screenshotPath,
             )
         }
     }
 
     var menuExpanded by remember { mutableStateOf(false) }
-    val shotBitmap = rememberLocalImageBitmap(detail.screenshotPath, maxDim = 360)
-    val link = quote?.link
+    val activeScreenshotPath = activeDraft?.screenshotPath ?: detail.screenshotPath
+    val shotBitmap = rememberLocalImageBitmap(activeScreenshotPath, maxDim = 360)
+    val link = activeDraft?.link ?: formalQuote?.link
 
     Box(
         modifier = modifier
@@ -344,19 +395,31 @@ fun ItemDetailScreen(
                     EvidenceBadge(summary = detail.evidenceSummary)
                 }
 
-                // 识别失败 / 可疑出错条（U3-manual）
+                // 识别失败 / 可疑出错条（U3-manual / 草稿待确认）
                 if (alertMessage != null) {
                     PaperAlertBanner(
                         message = alertMessage,
-                        actionLabel = if (priceSuspicious && validPrice) "确认" else null,
-                        onAction = if (priceSuspicious && validPrice) {
-                            { priceSuspicious = false }
+                        actionLabel = if (!isQaMode && canConfirmDraft) "确认" else null,
+                        onAction = if (!isQaMode && canConfirmDraft) {
+                            {
+                                priceSuspicious = false
+                                onConfirmDraft(
+                                    priceFen!!,
+                                    currentSpec,
+                                    activeDraft?.store,
+                                    activeDraft?.link,
+                                )
+                            }
+                        } else null,
+                        secondaryActionLabel = if (!isQaMode && activeDraft != null) "放弃" else null,
+                        onSecondaryAction = if (!isQaMode && activeDraft != null) {
+                            onDiscardDraft
                         } else null,
                         modifier = Modifier.padding(top = 20.dp),
                     )
                 }
 
-                // 主结论区 + 价尺
+                // 主结论区 + 价尺（草稿未完成时按上一条正式报价显示）
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -365,21 +428,21 @@ fun ItemDetailScreen(
                     if (goodLine == null) {
                         // C2.3：没设好价线时只显示单位价和「设好价线」，不出囤/买/等
                         NoGoodLineHero(
-                            unitPrice = okUnitPrice?.value,
+                            unitPrice = heroUnitPrice,
                             unitSuffix = item.basis.unitSuffix(),
                             onSetGoodLine = onEditItem,
                         )
                     } else {
                         VerdictHero(
-                            verdict = computedVerdict,
-                            unitPrice = okUnitPrice?.value,
-                            priceSuspicious = priceSuspicious,
+                            verdict = heroVerdict,
+                            unitPrice = heroUnitPrice,
+                            priceSuspicious = false,
                             goodLine = goodLine,
                             unitSuffix = item.basis.unitSuffix(),
                         )
                         PriceRuler(
-                            unitPrice = if (!priceSuspicious) okUnitPrice?.value else null,
-                            verdict = computedVerdict,
+                            unitPrice = heroUnitPrice,
+                            verdict = heroVerdict,
                             goodLine = goodLine,
                             usual = usual,
                             modifier = Modifier
@@ -389,16 +452,41 @@ fun ItemDetailScreen(
                     }
                 }
 
-                // 「这次」可编辑报价区
+                // 「这次」可编辑报价区（草稿存在时编辑草稿，确认后升级为正式报价）
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 32.dp),
                 ) {
-                    PaperSectionHeader(icon = PcIconName.TAG, title = "这次")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PaperSectionHeader(icon = PcIconName.TAG, title = "这次")
+                        if (!isQaMode && activeDraft != null) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 10.dp)
+                                    .height(20.dp)
+                                    .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                                    .background(PaperTokens.Warning.copy(alpha = 0.14f))
+                                    .padding(horizontal = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "待确认",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 11.sp,
+                                    lineHeight = 13.sp,
+                                    color = PaperTokens.Warning,
+                                )
+                            }
+                        }
+                    }
 
                     val hasAnyError = showPriceError ||
-                        (fromShareOrEdit && missingFields.isNotEmpty()) ||
+                        (fromDraftOrEdit && missingFields.isNotEmpty()) ||
                         showBundlePerUnitError
 
                     Row(
@@ -447,33 +535,33 @@ fun ItemDetailScreen(
                                 priceError = showPriceError,
                                 priceErrorText = when {
                                     priceSuspicious -> "待确认"
-                                    fromShareOrEdit && !validPrice -> "未识别"
+                                    fromDraftOrEdit && !validPrice -> "未识别"
                                     else -> null
                                 },
                                 priceFocusRequester = priceFocusRequester,
                                 forcePriceFocusedVisual = isQaMode && showPriceError,
                                 layersText = layersText,
                                 onLayersChange = { layersText = digitsOnly(it); userEdited = true },
-                                layersError = fromShareOrEdit && SpecField.LAYERS in missingFields,
+                                layersError = fromDraftOrEdit && SpecField.LAYERS in missingFields,
                                 pullsText = pullsText,
                                 onPullsChange = { pullsText = digitsOnly(it); userEdited = true },
-                                pullsError = fromShareOrEdit && SpecField.PULLS in missingFields,
+                                pullsError = fromDraftOrEdit && SpecField.PULLS in missingFields,
                                 packsText = packsText,
                                 onPacksChange = {
                                     packsText = digitsOnly(it)
                                     if (packsText.isNotEmpty()) bundleSuspicious = false
                                     userEdited = true
                                 },
-                                packsError = fromShareOrEdit && SpecField.PACKS in missingFields,
+                                packsError = fromDraftOrEdit && SpecField.PACKS in missingFields,
                                 gramsText = gramsText,
                                 onGramsChange = { gramsText = digitsOnly(it); userEdited = true },
-                                gramsError = fromShareOrEdit && SpecField.GRAMS in missingFields,
+                                gramsError = fromDraftOrEdit && SpecField.GRAMS in missingFields,
                                 mlText = mlText,
                                 onMlChange = { mlText = digitsOnly(it); userEdited = true },
-                                mlError = fromShareOrEdit && SpecField.MILLILITERS in missingFields,
+                                mlError = fromDraftOrEdit && SpecField.MILLILITERS in missingFields,
                                 piecesText = piecesText,
                                 onPiecesChange = { piecesText = digitsOnly(it); userEdited = true },
-                                piecesError = fromShareOrEdit && SpecField.PIECES in missingFields,
+                                piecesError = fromDraftOrEdit && SpecField.PIECES in missingFields,
                             )
 
                             if (item.basis == CompareBasis.PER_SQUARE_METER_SINGLE_LAYER) {
@@ -485,8 +573,8 @@ fun ItemDetailScreen(
                                         label = "长(mm)",
                                         value = lengthMmText,
                                         onValueChange = { lengthMmText = digitsOnly(it); userEdited = true },
-                                        isError = fromShareOrEdit && SpecField.LENGTH_MM in missingFields,
-                                        errorText = if (fromShareOrEdit && SpecField.LENGTH_MM in missingFields) "未识别" else null,
+                                        isError = fromDraftOrEdit && SpecField.LENGTH_MM in missingFields,
+                                        errorText = if (fromDraftOrEdit && SpecField.LENGTH_MM in missingFields) "未识别" else null,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -495,8 +583,8 @@ fun ItemDetailScreen(
                                         label = "宽(mm)",
                                         value = widthMmText,
                                         onValueChange = { widthMmText = digitsOnly(it); userEdited = true },
-                                        isError = fromShareOrEdit && SpecField.WIDTH_MM in missingFields,
-                                        errorText = if (fromShareOrEdit && SpecField.WIDTH_MM in missingFields) "未识别" else null,
+                                        isError = fromDraftOrEdit && SpecField.WIDTH_MM in missingFields,
+                                        errorText = if (fromDraftOrEdit && SpecField.WIDTH_MM in missingFields) "未识别" else null,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -517,7 +605,7 @@ fun ItemDetailScreen(
                                             if (packsPerUnitText.isNotEmpty()) bundleSuspicious = false
                                             userEdited = true
                                         },
-                                        isError = showBundlePerUnitError || (fromShareOrEdit && SpecField.PACKS_PER_UNIT in missingFields),
+                                        isError = showBundlePerUnitError || (fromDraftOrEdit && SpecField.PACKS_PER_UNIT in missingFields),
                                         errorText = if (showBundlePerUnitError) "缺每提包数" else null,
                                         tabularNums = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -541,8 +629,10 @@ fun ItemDetailScreen(
                     }
 
                     // 商店标签 + 时间 + 总量行
+                    val displayTime = activeDraft?.createdAt ?: formalQuote?.quotedAt ?: Instant.now()
+                    val displayStore = activeDraft?.store ?: formalQuote?.store
                     val metaParts = buildList {
-                        add(formatQuoteTime(quote?.quotedAt ?: Instant.now()))
+                        add(formatQuoteTime(displayTime))
                         if (okUnitPrice != null) {
                             add(formatTotalAmount(okUnitPrice.totalAmount, item.basis))
                         }
@@ -553,7 +643,7 @@ fun ItemDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        quote?.store?.takeIf { it.isNotBlank() }?.let { store ->
+                        displayStore?.takeIf { it.isNotBlank() }?.let { store ->
                             PaperStoreTag(name = store)
                         }
                         Text(
@@ -1281,6 +1371,7 @@ private fun EvidenceSectionList(evidence: List<Evidence>) {
 }
 
 private fun buildDetailAlertMessage(
+    hasDraft: Boolean,
     showPriceMissing: Boolean,
     priceSuspicious: Boolean,
     priceSuspiciousReason: String?,
@@ -1295,6 +1386,7 @@ private fun buildDetailAlertMessage(
         missingNames.isNotEmpty() -> "未识别到${missingNames.joinToString("、")}"
         priceSuspicious -> priceSuspiciousReason?.let { "价格待确认 · $it" } ?: "价格待确认，请核对单品实付"
         bundleSuspicious -> "缺每提或每箱包数，请补充"
+        hasDraft -> "新报价待确认"
         else -> null
     }
 }

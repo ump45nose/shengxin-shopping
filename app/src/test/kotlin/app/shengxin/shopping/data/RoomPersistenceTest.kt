@@ -8,8 +8,11 @@ import app.shengxin.core.Evidence
 import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.Field
+import app.shengxin.core.ParsedQuote
 import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
+import app.shengxin.core.SpecField
 import app.shengxin.core.Verdict
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -23,6 +26,7 @@ import java.time.Instant
 import java.time.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -216,5 +220,243 @@ class RoomPersistenceTest {
         assertEquals(1750L, detail?.latestQuote?.priceFen)
         assertEquals("https://example.com/", detail?.latestQuote?.link)
         assertEquals("/tmp/s1.jpg", detail?.screenshotPath)
+    }
+
+    @Test
+    fun suspiciousDraftDoesNotAffectFormalQuoteOrVerdictUntilConfirmed() = runTest {
+        val item = repository.createItem(
+            name = "清风抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("0.73"),
+            manualUsual = BigDecimal("0.90"),
+        )
+        val productId = item.preferredProductId!!
+        val original = repository.saveQuote(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 2159L,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            store = "京东",
+            link = "https://item.jd.com/1.html",
+            screenshotPath = "/tmp/jd29.jpg",
+            croppedProductImagePath = "/tmp/thumb1.jpg",
+        )
+
+        repository.saveDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 858L,
+            priceSuspicious = true,
+            priceSuspiciousReason = "附近有优惠、原价或整单金额",
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            bundleSuspicious = false,
+            store = "拼多多",
+            link = null,
+            screenshotPath = "/tmp/c26.jpg",
+            thumbnailPath = "/tmp/thumb26.jpg",
+        )
+
+        // 同步表 quotes 仍只有原正式报价，未写入未确认的可疑草稿
+        val quotesBeforeConfirm = db.quoteDao().observeByItem(item.id).first()
+        assertEquals(1, quotesBeforeConfirm.size)
+        assertEquals(original.id, quotesBeforeConfirm.single().id)
+        assertEquals(2159L, quotesBeforeConfirm.single().priceFen)
+
+        // 清单和详情继续按上一条正式报价显示，并带有待确认草稿标记
+        val summary = repository.observeItemSummaries().first().single()
+        assertEquals(Verdict.BUY, summary.verdict)
+        assertEquals(2159L, summary.latestQuote?.priceFen)
+        assertTrue(summary.hasPendingDraft)
+
+        val detail = repository.observeItemDetail(item.id).first()
+        assertNotNull(detail)
+        assertEquals(2159L, detail.latestQuote?.priceFen)
+        assertEquals(858L, detail.pendingDraft?.priceFen)
+        assertTrue(detail.pendingDraft?.priceSuspicious == true)
+
+        // 用户确认草稿后，才正式写入 quotes 并清掉草稿
+        val promoted = repository.promoteDraft(
+            itemId = item.id,
+            priceFen = 858L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = null,
+        )
+        assertNotNull(promoted)
+        assertEquals("https://item.jd.com/1.html", promoted.link)
+
+        val summaryAfter = repository.observeItemSummaries().first().single()
+        assertEquals(Verdict.STOCK_UP, summaryAfter.verdict)
+        assertEquals(858L, summaryAfter.latestQuote?.priceFen)
+        assertFalse(summaryAfter.hasPendingDraft)
+
+        val detailAfter = repository.observeItemDetail(item.id).first()
+        assertNull(detailAfter?.pendingDraft)
+        assertEquals("/tmp/c26.jpg", detailAfter?.screenshotPath)
+    }
+
+    @Test
+    fun discardingIncompleteDraftWritesNoQuoteAndKeepsPreviousLatest() = runTest {
+        val item = repository.createItem(
+            name = "抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("0.73"),
+            manualUsual = BigDecimal("0.90"),
+        )
+        val productId = item.preferredProductId!!
+        repository.saveQuote(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 2159L,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = "/tmp/jd.jpg",
+            croppedProductImagePath = "/tmp/thumb-jd.jpg",
+        )
+
+        val draft = repository.saveDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = null,
+            priceSuspicious = false,
+            priceSuspiciousReason = null,
+            spec = Spec(),
+            bundleSuspicious = false,
+            store = null,
+            link = null,
+            screenshotPath = "/tmp/unreadable.jpg",
+            thumbnailPath = "/tmp/thumb-unreadable.jpg",
+        )
+
+        // 未完成时仅改草稿，不写 0 元报价
+        repository.updateDraft(
+            itemId = item.id,
+            priceFen = 1990L,
+            priceSuspicious = false,
+            spec = Spec(layers = 3),
+            bundleSuspicious = false,
+        )
+        val quotesDuringDraft = db.quoteDao().observeByItem(item.id).first()
+        assertEquals(1, quotesDuringDraft.size)
+        assertEquals(2159L, quotesDuringDraft.single().priceFen)
+        val updatedDraft = repository.observeItemDetail(item.id).first()?.pendingDraft
+        assertEquals(draft.createdAt, updatedDraft?.createdAt)
+        assertEquals(1990L, updatedDraft?.priceFen)
+
+        // 放弃草稿：删除草稿，不写任何 Quote，旧报价仍是最新且主图未被覆盖
+        repository.discardDraft(item.id)
+
+        val quotesAfterDiscard = db.quoteDao().observeByItem(item.id).first()
+        assertEquals(1, quotesAfterDiscard.size)
+        assertEquals(2159L, quotesAfterDiscard.single().priceFen)
+
+        val summary = repository.observeItemSummaries().first().single()
+        assertFalse(summary.hasPendingDraft)
+        assertEquals(2159L, summary.latestQuote?.priceFen)
+        assertEquals("/tmp/thumb-jd.jpg", summary.preferredProduct?.image)
+
+        val detail = repository.observeItemDetail(item.id).first()
+        assertNull(detail?.pendingDraft)
+        assertEquals(2159L, detail?.latestQuote?.priceFen)
+        assertEquals("/tmp/jd.jpg", detail?.screenshotPath)
+    }
+
+    @Test
+    fun checksAutoConfirmabilityStrictly() {
+        val clean = ParsedQuote(
+            price = Field(1750L, suspicious = false),
+            spec = mapOf(
+                SpecField.LAYERS to Field(3),
+                SpecField.PULLS to Field(100),
+                SpecField.PACKS to Field(24),
+            ),
+            link = null,
+        )
+        assertTrue(isAutoConfirmable(clean, CompareBasis.PER_100_PULLS))
+
+        val suspiciousPrice = clean.copy(price = Field(858L, suspicious = true, reason = "优惠同屏"))
+        assertFalse(isAutoConfirmable(suspiciousPrice, CompareBasis.PER_100_PULLS))
+
+        val missingPrice = clean.copy(price = null)
+        assertFalse(isAutoConfirmable(missingPrice, CompareBasis.PER_100_PULLS))
+
+        val missingSpec = clean.copy(spec = mapOf(SpecField.LAYERS to Field(3), SpecField.PULLS to Field(100)))
+        assertFalse(isAutoConfirmable(missingSpec, CompareBasis.PER_100_PULLS))
+
+        val suspiciousBundle = ParsedQuote(
+            price = Field(1149L, suspicious = false),
+            spec = mapOf(
+                SpecField.QUANTITY to Field(6, suspicious = true, reason = "缺每提或每箱包数"),
+                SpecField.PULLS to Field(210),
+            ),
+            link = null,
+        )
+        assertFalse(isAutoConfirmable(suspiciousBundle, CompareBasis.PER_100_PULLS))
+    }
+
+    @Test
+    fun isolatesPreferredAndAlternateSlotsAndFlagsUseAlternate() = runTest {
+        val item = repository.createItem(
+            name = "面巾纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_SQUARE_METER_SINGLE_LAYER,
+            manualGood = null,
+            manualUsual = null,
+        )
+        val preferred = repository.ensureProductForSlot(item.id, useAlternate = false)!!
+        val alternate = repository.ensureProductForSlot(item.id, useAlternate = true)!!
+
+        repository.saveQuote(
+            itemId = item.id,
+            productId = preferred.id,
+            priceFen = 5837L,
+            spec = Spec(layers = 3, pulls = 100, packs = 60, lengthMm = 195, widthMm = 133),
+            store = null,
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        repository.saveDraft(
+            itemId = item.id,
+            productId = preferred.id,
+            priceFen = 858L,
+            priceSuspicious = true,
+            priceSuspiciousReason = "可疑",
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            bundleSuspicious = false,
+            store = null,
+            link = null,
+            screenshotPath = null,
+            thumbnailPath = null,
+        )
+        repository.saveQuote(
+            itemId = item.id,
+            productId = alternate.id,
+            priceFen = 1149L,
+            spec = Spec(layers = 4, pulls = 210, packs = 12, lengthMm = 170, widthMm = 154),
+            store = null,
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+
+        val prefDetail = repository.observeItemDetail(item.id, useAlternate = false).first()
+        val altDetail = repository.observeItemDetail(item.id, useAlternate = true).first()
+
+        assertNotNull(prefDetail)
+        assertNotNull(altDetail)
+        assertFalse(prefDetail.useAlternate)
+        assertEquals(5837L, prefDetail.latestQuote?.priceFen)
+        assertEquals(858L, prefDetail.pendingDraft?.priceFen)
+
+        assertTrue(altDetail.useAlternate)
+        assertEquals(1149L, altDetail.latestQuote?.priceFen)
+        assertNull(altDetail.pendingDraft)
     }
 }

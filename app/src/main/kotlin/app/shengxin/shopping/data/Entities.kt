@@ -175,6 +175,68 @@ data class LocalQuoteMediaEntity(
     val screenshotPath: String?,
 )
 
+// 本机私有表（不同步）：保存分享进来尚未确认或未填完的报价草稿
+@Entity(tableName = "local_quote_drafts")
+data class LocalQuoteDraftEntity(
+    @PrimaryKey val itemId: String,
+    val productId: String,
+    val priceFen: Long?,
+    val priceSuspicious: Boolean,
+    val priceSuspiciousReason: String?,
+    @Embedded(prefix = "spec_") val spec: SpecEmbedded,
+    val bundleSuspicious: Boolean,
+    val store: String?,
+    val link: String?,
+    val screenshotPath: String?,
+    val thumbnailPath: String?,
+    val createdAt: Long,
+)
+
+data class QuoteDraft(
+    val itemId: String,
+    val productId: String,
+    val priceFen: Long?,
+    val priceSuspicious: Boolean,
+    val priceSuspiciousReason: String?,
+    val spec: Spec,
+    val bundleSuspicious: Boolean,
+    val store: String?,
+    val link: String?,
+    val screenshotPath: String?,
+    val thumbnailPath: String?,
+    val createdAt: Instant,
+)
+
+fun LocalQuoteDraftEntity.toDomain(): QuoteDraft = QuoteDraft(
+    itemId = itemId,
+    productId = productId,
+    priceFen = priceFen,
+    priceSuspicious = priceSuspicious,
+    priceSuspiciousReason = priceSuspiciousReason,
+    spec = spec.toCore(),
+    bundleSuspicious = bundleSuspicious,
+    store = store,
+    link = link,
+    screenshotPath = screenshotPath,
+    thumbnailPath = thumbnailPath,
+    createdAt = Instant.ofEpochMilli(createdAt),
+)
+
+fun QuoteDraft.toEntity(): LocalQuoteDraftEntity = LocalQuoteDraftEntity(
+    itemId = itemId,
+    productId = productId,
+    priceFen = priceFen,
+    priceSuspicious = priceSuspicious,
+    priceSuspiciousReason = priceSuspiciousReason,
+    spec = SpecEmbedded.from(spec),
+    bundleSuspicious = bundleSuspicious,
+    store = store,
+    link = link,
+    screenshotPath = screenshotPath,
+    thumbnailPath = thumbnailPath,
+    createdAt = createdAt.toEpochMilli(),
+)
+
 fun Item.toEntity(): ItemEntity = ItemEntity(
     id = id,
     familyId = familyId,

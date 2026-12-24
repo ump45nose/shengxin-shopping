@@ -3,20 +3,18 @@ package app.shengxin.shopping.ui
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.EvidenceSummary
-import app.shengxin.core.Field
 import app.shengxin.core.Item
-import app.shengxin.core.ParsedQuote
 import app.shengxin.core.PriceLines
 import app.shengxin.core.Product
 import app.shengxin.core.Quote
 import app.shengxin.core.Spec
-import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.unitPrice
 import app.shengxin.core.verdict
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
 import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.data.QuoteDraft
 import java.math.BigDecimal
 import java.time.Instant
 
@@ -137,7 +135,7 @@ object QaFixtures {
         )
     }
 
-    fun detailOk(): Pair<ItemDetailData, ParsedQuote?> {
+    fun detailOk(): ItemDetailData {
         val prod = Product(
             id = "qa-prod-detail",
             updatedBy = LOCAL_NICKNAME,
@@ -167,37 +165,38 @@ object QaFixtures {
             link = "https://item.jd.com/1000123456.html",
             quotedAt = sampleTime,
         )
-        val detail = ItemDetailData(
+        return ItemDetailData(
             item = item,
+            useAlternate = false,
             preferredProduct = prod,
             alternateProduct = null,
             activeProduct = prod,
             latestQuote = quote,
             screenshotPath = null,
+            pendingDraft = null,
             evidence = emptyList(),
             evidenceSummary = EvidenceSummary.UNKNOWN,
             purchases = emptyList(),
             priceLines = PriceLines(item.manualGood, item.manualUsual),
         )
-        return detail to null
     }
 
-    fun detailManual(): Pair<ItemDetailData, ParsedQuote> {
-        val (base, _) = detailOk()
-        val partialSpec = Spec(layers = 3, pulls = 130, packs = null)
-        val quote = base.latestQuote!!.copy(
-            id = "qa-quote-manual",
-            priceFen = 0L,
-            spec = partialSpec,
+    fun detailManual(): ItemDetailData {
+        val base = detailOk()
+        val draft = QuoteDraft(
+            itemId = base.item.id,
+            productId = base.preferredProduct!!.id,
+            priceFen = null,
+            priceSuspicious = false,
+            priceSuspiciousReason = null,
+            spec = Spec(layers = 3, pulls = 130, packs = null),
+            bundleSuspicious = false,
+            store = "京东自营",
+            link = base.latestQuote?.link,
+            screenshotPath = null,
+            thumbnailPath = null,
+            createdAt = sampleTime,
         )
-        val parsed = ParsedQuote(
-            price = null,
-            spec = mapOf(
-                SpecField.LAYERS to Field(3),
-                SpecField.PULLS to Field(130),
-            ),
-            link = quote.link,
-        )
-        return base.copy(latestQuote = quote) to parsed
+        return base.copy(latestQuote = null, pendingDraft = draft)
     }
 }

@@ -169,11 +169,12 @@ private fun ShengxinRoot(
 
             is AppScreen.ItemDetail -> {
                 val currentDetail = detail
-                if (currentDetail != null && currentDetail.item.id == screen.itemId) {
+                if (currentDetail != null &&
+                    currentDetail.item.id == screen.itemId &&
+                    currentDetail.useAlternate == screen.useAlternate
+                ) {
                     ItemDetailScreen(
                         detail = currentDetail,
-                        useAlternate = screen.useAlternate,
-                        incomingParse = screen.incomingParse,
                         focusToken = screen.focusToken,
                         onBack = { viewModel.openList() },
                         onSwitchSlot = { alt -> viewModel.switchProductSlot(alt) },
@@ -181,10 +182,29 @@ private fun ShengxinRoot(
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = onCopyLink,
                         onOpenLink = onOpenLink,
+                        onUpdateDraft = { fen, suspicious, spec, bundleSusp ->
+                            viewModel.updateDraft(
+                                itemId = currentDetail.item.id,
+                                priceFen = fen,
+                                priceSuspicious = suspicious,
+                                spec = spec,
+                                bundleSuspicious = bundleSusp,
+                            )
+                        },
+                        onConfirmDraft = { fen, spec, store, link ->
+                            viewModel.confirmDraft(
+                                itemId = currentDetail.item.id,
+                                priceFen = fen,
+                                spec = spec,
+                                store = store,
+                                link = link,
+                            )
+                        },
+                        onDiscardDraft = { viewModel.discardDraft(currentDetail.item.id) },
                         onSaveQuoteEdit = { quoteId, fen, spec, store, link, shotPath ->
                             viewModel.saveQuoteEdit(
                                 itemId = currentDetail.item.id,
-                                useAlternate = screen.useAlternate,
+                                useAlternate = currentDetail.useAlternate,
                                 existingQuoteId = quoteId,
                                 priceFen = fen,
                                 spec = spec,
@@ -208,11 +228,9 @@ private fun ShengxinRoot(
                         )
                     }
                     QaScreenRoute.U3_DETAIL -> {
-                        val (qaDetail, qaParse) = remember { QaFixtures.detailOk() }
+                        val qaDetail = remember { QaFixtures.detailOk() }
                         ItemDetailScreen(
                             detail = qaDetail,
-                            useAlternate = false,
-                            incomingParse = qaParse,
                             focusToken = 0,
                             isQaMode = true,
                             onBack = { viewModel.openList() },
@@ -221,15 +239,16 @@ private fun ShengxinRoot(
                             onDeleteItem = {},
                             onCopyLink = onCopyLink,
                             onOpenLink = onOpenLink,
+                            onUpdateDraft = { _, _, _, _ -> },
+                            onConfirmDraft = { _, _, _, _ -> },
+                            onDiscardDraft = {},
                             onSaveQuoteEdit = { _, _, _, _, _, _ -> },
                         )
                     }
                     QaScreenRoute.U3_MANUAL -> {
-                        val (qaDetail, qaParse) = remember { QaFixtures.detailManual() }
+                        val qaDetail = remember { QaFixtures.detailManual() }
                         ItemDetailScreen(
                             detail = qaDetail,
-                            useAlternate = false,
-                            incomingParse = qaParse,
                             focusToken = 1,
                             isQaMode = true,
                             onBack = { viewModel.openList() },
@@ -238,6 +257,9 @@ private fun ShengxinRoot(
                             onDeleteItem = {},
                             onCopyLink = onCopyLink,
                             onOpenLink = onOpenLink,
+                            onUpdateDraft = { _, _, _, _ -> },
+                            onConfirmDraft = { _, _, _, _ -> },
+                            onDiscardDraft = {},
                             onSaveQuoteEdit = { _, _, _, _, _, _ -> },
                         )
                     }
