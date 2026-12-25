@@ -3,6 +3,7 @@ package app.shengxin.shopping.ui
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.EvidenceSource
+import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
@@ -262,6 +263,27 @@ fun EvidenceSource.label(): String = when (this) {
     EvidenceSource.PACKAGING -> "包装"
     EvidenceSource.AI -> "AI"
     EvidenceSource.PRESET -> "预置"
+}
+
+const val PRESET_UNKNOWN_EVIDENCE_LABEL = "未知 · 买到后拍包装核"
+
+fun isPresetUnknownEvidence(source: EvidenceSource, status: EvidenceStatus): Boolean =
+    source == EvidenceSource.PRESET && status == EvidenceStatus.UNKNOWN
+
+fun formatEvidenceStatusLabel(source: EvidenceSource, status: EvidenceStatus): String = when (status) {
+    EvidenceStatus.VERIFIED -> "已核"
+    EvidenceStatus.PENDING -> "待核"
+    EvidenceStatus.UNKNOWN -> if (source == EvidenceSource.PRESET) PRESET_UNKNOWN_EVIDENCE_LABEL else "未知"
+}
+
+fun formatEvidenceAdditionalNotes(source: EvidenceSource, status: EvidenceStatus, notes: String?): String? {
+    val raw = notes?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (!isPresetUnknownEvidence(source, status)) return raw
+    val stripped = raw
+        .removePrefix("买到后拍包装核")
+        .trimStart('；', ';', '·', '，', ',', ' ')
+        .trim()
+    return stripped.takeIf { it.isNotEmpty() }
 }
 
 fun formatVerifiedEvidenceBadge(

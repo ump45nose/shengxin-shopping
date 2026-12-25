@@ -226,6 +226,7 @@ class MainViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private var focusCounter = 0
+    private var packagingPromptCounter = 0
     private val draftMutex = Mutex()
     private val draftSeqCounter = AtomicLong(0L)
     private val latestDraftSeq = ConcurrentHashMap<Pair<String, Boolean>, Long>()
@@ -721,15 +722,49 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun openEvidenceVerify(itemId: String, useAlternate: Boolean = false) {
+    fun openPackagingVerifyForEvidenceCard(card: EvidenceCardSeed) {
+        if (_isAddingEvidenceCards.value) return
+        viewModelScope.launch {
+            _isAddingEvidenceCards.value = true
+            try {
+                val (item, useAlternate) = repository.ensureEvidenceCardItem(
+                    card = card,
+                    checkedBy = _evidenceSeedPack.value.checkedBy,
+                )
+                openEvidenceVerify(
+                    itemId = item.id,
+                    useAlternate = useAlternate,
+                    promptPackagingPhoto = true,
+                )
+            } finally {
+                _isAddingEvidenceCards.value = false
+            }
+        }
+    }
+
+    fun openEvidenceVerify(
+        itemId: String,
+        useAlternate: Boolean = false,
+        promptPackagingPhoto: Boolean = false,
+    ) {
         aiLookupJob?.cancel()
         detailRequest.value = itemId to useAlternate
-        _evidenceVerifyState.value = EvidenceVerifyUiState(isNewProductMode = false)
+        val promptToken = if (promptPackagingPhoto) ++packagingPromptCounter else 0
+        _evidenceVerifyState.value = EvidenceVerifyUiState(
+            isNewProductMode = false,
+            packagingPromptToken = promptToken,
+        )
         _uiState.update {
             it.copy(
                 screen = AppScreen.EvidenceVerify(itemId = itemId, useAlternate = useAlternate),
                 pendingShare = null,
             )
+        }
+    }
+
+    fun consumePackagingPrompt() {
+        _evidenceVerifyState.update { state ->
+            if (state.packagingPromptToken == 0) state else state.copy(packagingPromptToken = 0)
         }
     }
 
@@ -1065,16 +1100,13 @@ class MainViewModel internal constructor(
             val currentEvidence: List<Evidence>
 
             if (screen.itemId != null) {
-                val currentDetail = itemDetail.value
-                    ?.takeIf { it.item.id == screen.itemId && it.useAlternate == screen.useAlternate }
-                    ?: repository.observeItemDetail(screen.itemId, screen.useAlternate).first()
+                val lookupContext = repository.getEvidenceLookupContext(screen.itemId, screen.useAlternate)
                     ?: return@launch
-                category = currentDetail.item.category
-                val active = currentDetail.activeProduct ?: currentDetail.preferredProduct
-                brand = active?.brand.orEmpty()
-                productName = active?.name?.takeIf { it.isNotBlank() } ?: currentDetail.item.name
-                spec = active?.spec ?: currentDetail.latestQuote?.spec ?: Spec()
-                currentEvidence = currentDetail.evidence
+                category = lookupContext.category
+                brand = lookupContext.brand
+                productName = lookupContext.productName
+                spec = lookupContext.spec
+                currentEvidence = lookupContext.evidence
             } else {
                 val state = _evidenceVerifyState.value
                 val cleanName = state.draftName.trim()

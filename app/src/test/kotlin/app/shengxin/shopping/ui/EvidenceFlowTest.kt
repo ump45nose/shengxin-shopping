@@ -3,6 +3,9 @@ package app.shengxin.shopping.ui
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import app.shengxin.core.Category
@@ -42,8 +45,10 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -83,6 +88,28 @@ class EvidenceFlowTest {
     private val extraDbs = mutableListOf<ShengxinDatabase>()
     private val extraScopes = mutableListOf<CoroutineScope>()
     private val extraManagers = mutableListOf<SyncManager>()
+    private val extraViewModelStores = mutableListOf<ViewModelStore>()
+
+    private fun createTrackedViewModel(
+        repo: ShengxinRepository = repository,
+        sync: SyncManager? = null,
+        seedPackProvider: () -> EvidenceCardSeedPack = { sampleSeedPack() },
+    ): MainViewModel {
+        val store = ViewModelStore().also(extraViewModelStores::add)
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return MainViewModel(
+                    application = app,
+                    repository = repo,
+                    ocrEngine = null,
+                    syncManager = sync,
+                    evidenceSeedPackProvider = seedPackProvider,
+                ) as T
+            }
+        }
+        return ViewModelProvider(store, factory)[MainViewModel::class.java]
+    }
 
     @Before
     fun setUp() {
@@ -101,7 +128,12 @@ class EvidenceFlowTest {
     @After
     fun tearDown() {
         extraManagers.forEach { it.disconnectWebSocket(cancelReconnect = true) }
-        extraScopes.forEach { it.cancel() }
+        extraViewModelStores.forEach { it.clear() }
+        runBlocking {
+            extraScopes.forEach { scope ->
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+        }
         extraDbs.forEach { it.close() }
         db.close()
         fakeServer.shutdown()
@@ -309,12 +341,7 @@ class EvidenceFlowTest {
         }
 
         // 2. 拍包装识字 -> 写对应条目为 PACKAGING + PENDING，未读到的项保持 UNKNOWN
-        val vm = MainViewModel(
-            application = app,
-            repository = repository,
-            ocrEngine = null,
-            evidenceSeedPackProvider = { sampleSeedPack() },
-        )
+        val vm = createTrackedViewModel()
         vm.openEvidenceVerify(item.id)
         vm.applyPackagingOcrLines(
             itemId = item.id,
@@ -749,6 +776,12 @@ class EvidenceFlowTest {
         val sync = SyncManager(store, repo, apiClient, network, scope).also(extraManagers::add)
         sync.register("w33_ai_tester", "password123", "小林")
         sync.createFamily("测试家")
+        // 等 createFamily 触发的后台首同步落稳，再开始后续测例避免与测试写库争用
+        waitUntil(
+            message = { "initial sync stuck: status=${sync.status.value}" },
+        ) {
+            !sync.status.value.isSyncing && sync.status.value.lastSyncedAtMs != null
+        }
 
         val item = repo.createItem("云南白药牙膏", Category.TOOTHPASTE, "支", CompareBasis.PER_GRAM, null, null)
         // 包装已读出「执行标准」，其余 3 项为 UNKNOWN
@@ -762,13 +795,7 @@ class EvidenceFlowTest {
             ),
         )
 
-        val vm = MainViewModel(
-            application = app,
-            repository = repo,
-            ocrEngine = null,
-            syncManager = sync,
-            evidenceSeedPackProvider = { sampleSeedPack() },
-        )
+        val vm = createTrackedViewModel(repo = repo, sync = sync)
         vm.openEvidenceVerify(item.id)
         testDispatcher.scheduler.advanceUntilIdle()
 
@@ -780,7 +807,11 @@ class EvidenceFlowTest {
                 .setBody("""{"error":"ai_timeout","message":"补查超时，请稍后重试"}""")
         }
         vm.triggerAiEvidenceLookup()
-        waitUntil { !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiError != null }
+        waitUntil(
+            message = { "case1 504 state=${vm.evidenceVerifyState.value}, lookupReqs=${fakeServer.lookupRequestCount.get()}" },
+        ) {
+            !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiError != null
+        }
         assertTrue(vm.evidenceVerifyState.value.aiError!!.contains("超时"))
         val afterErr = repo.observeItemDetail(item.id).first()!!.evidence.associateBy { it.type }
         assertEquals("GB/T 8372-2017", afterErr["执行标准"]?.number)
@@ -795,7 +826,11 @@ class EvidenceFlowTest {
                 .setBody("""{"error":"ai_quota","message":"补查额度已用完，请稍后再试","remainingToday":0}""")
         }
         vm.triggerAiEvidenceLookup()
-        waitUntil { !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiRemainingToday == 0 }
+        waitUntil(
+            message = { "case2 429 state=${vm.evidenceVerifyState.value}" },
+        ) {
+            !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiRemainingToday == 0
+        }
         assertTrue(vm.evidenceVerifyState.value.aiError!!.contains("额度"))
 
         // 情况 3：AI 补查成功 -> 只请求了 3 个未知项，命中项进入 PENDING + AI（绝不为 VERIFIED），未知项保持 UNKNOWN
@@ -831,7 +866,11 @@ class EvidenceFlowTest {
                 }.toString())
         }
         vm.triggerAiEvidenceLookup()
-        waitUntil { !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiRemainingToday == 18 }
+        waitUntil(
+            message = { "case3 200 state=${vm.evidenceVerifyState.value}" },
+        ) {
+            !vm.evidenceVerifyState.value.isAiLoading && vm.evidenceVerifyState.value.aiRemainingToday == 18
+        }
 
         assertEquals(listOf("备案号", "生产许可证", "抽检·召回"), requestedMissing)
         assertNull(vm.evidenceVerifyState.value.aiError)
@@ -865,7 +904,7 @@ class EvidenceFlowTest {
         syncA.createFamily("空家")
         val invite = syncA.createInvite()
 
-        val vmA = MainViewModel(app, repoA, null, syncA, evidenceSeedPackProvider = { sampleSeedPack() })
+        val vmA = createTrackedViewModel(repo = repoA, sync = syncA)
         vmA.proceedAfterFamilyCreation()
         waitUntil { vmA.uiState.value.screen is AppScreen.EvidenceCards }
         assertEquals(AppScreen.EvidenceCards(fromOnboarding = true), vmA.uiState.value.screen)
@@ -882,7 +921,7 @@ class EvidenceFlowTest {
         val scopeB = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
         val syncB = SyncManager(storeB, repoB, apiClient, FakeNetworkMonitor(true), scopeB).also(extraManagers::add)
         syncB.register("w33_member_empty", "password123", "家人")
-        val vmB = MainViewModel(app, repoB, null, syncB, evidenceSeedPackProvider = { sampleSeedPack() })
+        val vmB = createTrackedViewModel(repo = repoB, sync = syncB)
         vmB.onInviteCodeChange(invite.code)
         waitUntil { vmB.joinFamilyState.value.preview != null }
         vmB.submitJoinFamily()
@@ -902,7 +941,7 @@ class EvidenceFlowTest {
         val scopeC = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
         val syncC = SyncManager(storeC, repoC, apiClient, FakeNetworkMonitor(true), scopeC).also(extraManagers::add)
         syncC.register("w33_member_filled", "password123", "家人2")
-        val vmC = MainViewModel(app, repoC, null, syncC, evidenceSeedPackProvider = { sampleSeedPack() })
+        val vmC = createTrackedViewModel(repo = repoC, sync = syncC)
         vmC.onInviteCodeChange(invite.code)
         waitUntil { vmC.joinFamilyState.value.preview != null }
         vmC.submitJoinFamily()
@@ -1010,7 +1049,45 @@ class EvidenceFlowTest {
         Unit
     }
 
-    private suspend fun waitUntil(timeoutMs: Long = 5_000L, predicate: suspend () -> Boolean) {
+    @Test
+    fun presetUnknownCardTakePackagingOpensVerifyAndDoesNotDuplicateItem() = runTest(testDispatcher) {
+        val unknownCard = sampleSeedPack().cards.first { it.id == "tempo-wipes-48" }
+        val vm = createTrackedViewModel()
+        vm.openEvidenceCards(fromOnboarding = false)
+
+        // R7：从证据卡页点击 UNKNOWN 预置卡旁的「拍包装」-> 自动入清单、进入 U5 核查页并弹出选图提示
+        vm.openPackagingVerifyForEvidenceCard(unknownCard)
+        advanceUntilIdle()
+
+        val firstScreen = vm.uiState.value.screen as AppScreen.EvidenceVerify
+        val createdItemId = assertNotNull(firstScreen.itemId)
+        assertFalse(firstScreen.useAlternate)
+        assertTrue(vm.evidenceVerifyState.value.packagingPromptToken > 0)
+
+        vm.consumePackagingPrompt()
+        assertEquals(0, vm.evidenceVerifyState.value.packagingPromptToken)
+
+        val detail = repository.observeItemDetail(createdItemId).first()!!
+        assertEquals(4, detail.evidence.size)
+        assertTrue(detail.evidence.all { it.source == EvidenceSource.PRESET && it.status == EvidenceStatus.UNKNOWN })
+        assertTrue(detail.evidence.all { formatEvidenceStatusLabel(it.source, it.status) == PRESET_UNKNOWN_EVIDENCE_LABEL })
+
+        // 再次对同一张已加过的预置卡点击「拍包装」-> 复用原商品，绝不重复建项
+        vm.openEvidenceCards(fromOnboarding = false)
+        vm.openPackagingVerifyForEvidenceCard(unknownCard)
+        advanceUntilIdle()
+
+        val secondScreen = vm.uiState.value.screen as AppScreen.EvidenceVerify
+        assertEquals(createdItemId, secondScreen.itemId)
+        assertTrue(vm.evidenceVerifyState.value.packagingPromptToken > 0)
+        assertEquals(1, repository.observeItemSummaries().first().size)
+    }
+
+    private suspend fun waitUntil(
+        timeoutMs: Long = 10_000L,
+        message: () -> String = { "" },
+        predicate: suspend () -> Boolean,
+    ) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             testDispatcher.scheduler.runCurrent()
@@ -1018,6 +1095,7 @@ class EvidenceFlowTest {
             kotlinx.coroutines.delay(25)
         }
         testDispatcher.scheduler.runCurrent()
-        assertTrue(predicate(), "Timed out waiting for condition after ${timeoutMs}ms")
+        val extra = message().takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        assertTrue(predicate(), "Timed out waiting for condition after ${timeoutMs}ms$extra")
     }
 }

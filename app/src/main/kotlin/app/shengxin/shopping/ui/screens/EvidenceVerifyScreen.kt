@@ -36,6 +36,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,8 +80,11 @@ import app.shengxin.shopping.ui.components.ProductThumbnail
 import app.shengxin.shopping.ui.components.rememberLocalImageBitmap
 import app.shengxin.shopping.ui.extractUrlHost
 import app.shengxin.shopping.ui.formatCardSpecSummary
+import app.shengxin.shopping.ui.formatEvidenceAdditionalNotes
+import app.shengxin.shopping.ui.formatEvidenceStatusLabel
 import app.shengxin.shopping.ui.formatTimeHm
 import app.shengxin.shopping.ui.formatVerifiedEvidenceBadge
+import app.shengxin.shopping.ui.isPresetUnknownEvidence
 import app.shengxin.shopping.ui.label
 import app.shengxin.shopping.ui.theme.PaperTokens
 import app.shengxin.shopping.ui.theme.PcIcon
@@ -101,6 +105,7 @@ data class EvidenceVerifyUiState(
     val aiRemainingToday: Int? = null,
     val nameError: String? = null,
     val isSavingNewItem: Boolean = false,
+    val packagingPromptToken: Int = 0,
 ) {
     val isAiLoading: Boolean get() = aiLoadingTypes.isNotEmpty()
     val isBusy: Boolean get() = isRecognizingPackaging || isAiLoading || isSavingNewItem
@@ -124,6 +129,7 @@ fun EvidenceVerifyScreen(
     onEditNumber: (type: String, number: String?) -> Unit,
     onTriggerAiLookup: () -> Unit,
     onSaveNewProduct: () -> Unit,
+    onConsumePackagingPrompt: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isNewMode = uiState.isNewProductMode || detail == null
@@ -172,6 +178,12 @@ fun EvidenceVerifyScreen(
     var editingEntry by remember { mutableStateOf<Evidence?>(null) }
     var confirmingVerified by remember { mutableStateOf<Pair<Evidence, LocalEvidenceOpen>?>(null) }
     var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+    LaunchedEffect(uiState.packagingPromptToken) {
+        if (uiState.packagingPromptToken > 0) {
+            showPhotoSourceDialog = true
+            onConsumePackagingPrompt()
+        }
+    }
     val localOpens = if (isNewMode) uiState.draftLocalOpens else detail!!.localEvidenceOpens
     val density = LocalDensity.current
     val bottomClearance = if (bottomBarHeightPx > 0) {
@@ -513,8 +525,10 @@ fun EvidenceVerifyScreen(
                             entry = entry,
                             localOpen = localOpen,
                             isAiLoading = isLoadingThis,
+                            isBusy = uiState.isBusy,
                             isLast = idx == checklist.lastIndex,
                             onEditNumber = { editingEntry = entry },
+                            onTakePackaging = { showPhotoSourceDialog = true },
                             onCheckOfficial = {
                                 val url = officialQueryUrl(entry.type, entry.number)
                                     ?: entry.sourceLink
@@ -847,8 +861,10 @@ private fun EvidenceChecklistRow(
     entry: Evidence,
     localOpen: LocalEvidenceOpen?,
     isAiLoading: Boolean,
+    isBusy: Boolean,
     isLast: Boolean,
     onEditNumber: () -> Unit,
+    onTakePackaging: () -> Unit,
     onCheckOfficial: () -> Unit,
     onOpenSourceLink: (String) -> Unit,
     onRequestMarkVerified: (LocalEvidenceOpen) -> Unit,
@@ -860,6 +876,9 @@ private fun EvidenceChecklistRow(
     val canConfirmOfficial = !isAiLoading &&
         entry.status != EvidenceStatus.VERIFIED &&
         validLocalOpen != null
+    val isPresetUnknown = isPresetUnknownEvidence(entry.source, entry.status)
+    val statusLabel = formatEvidenceStatusLabel(entry.source, entry.status)
+    val additionalNotes = formatEvidenceAdditionalNotes(entry.source, entry.status, entry.notes)
 
     val rowBackground = if (canConfirmOfficial) {
         PaperTokens.Secondary.copy(alpha = 0.45f)
@@ -955,14 +974,14 @@ private fun EvidenceChecklistRow(
                                 }
                                 if (entry.status == EvidenceStatus.PENDING) {
                                     Text(
-                                        text = "待核",
+                                        text = statusLabel,
                                         fontFamily = PaperTokens.UiFont,
                                         fontSize = 12.sp,
                                         color = PaperTokens.Info,
                                     )
                                 } else if (entry.status == EvidenceStatus.UNKNOWN) {
                                     Text(
-                                        text = "未知",
+                                        text = statusLabel,
                                         fontFamily = PaperTokens.UiFont,
                                         fontSize = 12.sp,
                                         color = PaperTokens.Warning,
@@ -975,35 +994,28 @@ private fun EvidenceChecklistRow(
                                     contentDescription = "编辑编号",
                                 )
                             }
-                            if (entry.status != EvidenceStatus.VERIFIED && !entry.notes.isNullOrBlank()) {
+                            if (entry.status != EvidenceStatus.VERIFIED && additionalNotes != null) {
                                 Text(
-                                    text = entry.notes!!,
+                                    text = additionalNotes,
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 12.sp,
-                                    color = if (entry.notes == "与官方不符") PaperTokens.Destructive else PaperTokens.Warning,
+                                    lineHeight = 17.sp,
+                                    color = if (additionalNotes == "与官方不符") PaperTokens.Destructive else PaperTokens.Warning,
                                 )
                             }
                         } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
+                            FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = if (entry.status == EvidenceStatus.PENDING) "待核" else "未知",
+                                    text = statusLabel,
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 13.sp,
                                     color = if (entry.status == EvidenceStatus.PENDING) PaperTokens.Info else PaperTokens.Warning,
                                 )
                                 if (entry.status == EvidenceStatus.PENDING) {
                                     SourceChip(source = entry.source)
-                                }
-                                if (entry.status != EvidenceStatus.VERIFIED && !entry.notes.isNullOrBlank()) {
-                                    Text(
-                                        text = "· ${entry.notes}",
-                                        fontFamily = PaperTokens.UiFont,
-                                        fontSize = 12.sp,
-                                        color = if (entry.notes == "与官方不符") PaperTokens.Destructive else PaperTokens.Warning,
-                                    )
                                 }
                                 if (entry.status != EvidenceStatus.VERIFIED) {
                                     Text(
@@ -1017,7 +1029,42 @@ private fun EvidenceChecklistRow(
                                             .clickable(role = Role.Button, onClick = onEditNumber)
                                             .padding(horizontal = 2.dp, vertical = 1.dp),
                                     )
+                                    if (isPresetUnknown && officialLink != null && !canConfirmOfficial) {
+                                        Text(
+                                            text = "核对",
+                                            fontFamily = PaperTokens.UiFont,
+                                            fontSize = 12.sp,
+                                            color = PaperTokens.MutedForeground,
+                                            textDecoration = TextDecoration.Underline,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                                                .clickable(role = Role.Button, onClick = onCheckOfficial)
+                                                .padding(horizontal = 2.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                    if (isPresetUnknown && canConfirmOfficial) {
+                                        Text(
+                                            text = "拍包装",
+                                            fontFamily = PaperTokens.UiFont,
+                                            fontSize = 12.sp,
+                                            color = PaperTokens.Primary,
+                                            textDecoration = TextDecoration.Underline,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                                                .clickable(enabled = !isBusy, role = Role.Button, onClick = onTakePackaging)
+                                                .padding(horizontal = 2.dp, vertical = 1.dp),
+                                        )
+                                    }
                                 }
+                            }
+                            if (entry.status != EvidenceStatus.VERIFIED && additionalNotes != null) {
+                                Text(
+                                    text = additionalNotes,
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = if (additionalNotes == "与官方不符") PaperTokens.Destructive else PaperTokens.SubtleForeground,
+                                )
                             }
                         }
 
@@ -1110,26 +1157,49 @@ private fun EvidenceChecklistRow(
                         }
                     }
 
-                    // 未打开官方页且未标已核时显示「核对 ↗」按钮
-                    if (entry.status != EvidenceStatus.VERIFIED && !canConfirmOfficial && officialLink != null) {
-                        PaperButton(
-                            onClick = onCheckOfficial,
-                            primary = false,
-                            height = 36.dp,
-                            horizontalPadding = 12.dp,
-                        ) {
-                            Text(
-                                text = "核对",
-                                fontFamily = PaperTokens.UiFont,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 13.sp,
-                                color = PaperTokens.Foreground,
-                            )
-                            PcIcon(
-                                name = PcIconName.EXTERNAL,
-                                size = 13.dp,
-                                tint = PaperTokens.Foreground,
-                            )
+                    // 未打开官方页且未标已核时：预置卡 UNKNOWN 条旁给「拍包装」入口，其余给「核对 ↗」
+                    if (entry.status != EvidenceStatus.VERIFIED && !canConfirmOfficial) {
+                        if (isPresetUnknown) {
+                            PaperButton(
+                                onClick = onTakePackaging,
+                                primary = false,
+                                enabled = !isBusy,
+                                height = 36.dp,
+                                horizontalPadding = 12.dp,
+                            ) {
+                                PcIcon(
+                                    name = PcIconName.IMAGE,
+                                    size = 14.dp,
+                                    tint = PaperTokens.Foreground,
+                                )
+                                Text(
+                                    text = "拍包装",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            }
+                        } else if (officialLink != null) {
+                            PaperButton(
+                                onClick = onCheckOfficial,
+                                primary = false,
+                                height = 36.dp,
+                                horizontalPadding = 12.dp,
+                            ) {
+                                Text(
+                                    text = "核对",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                                PcIcon(
+                                    name = PcIconName.EXTERNAL,
+                                    size = 13.dp,
+                                    tint = PaperTokens.Foreground,
+                                )
+                            }
                         }
                     }
                 }

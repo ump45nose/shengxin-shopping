@@ -44,10 +44,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.shengxin.core.Category
+import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.shopping.data.EVIDENCE_CARD_STORE_FILTERS
 import app.shengxin.shopping.data.EvidenceCardSeed
 import app.shengxin.shopping.data.EvidenceCardSeedPack
+import app.shengxin.shopping.ui.PRESET_UNKNOWN_EVIDENCE_LABEL
 import app.shengxin.shopping.ui.components.PaperButton
 import app.shengxin.shopping.ui.components.PaperIconButton
 import app.shengxin.shopping.ui.components.PaperSectionHeader
@@ -77,6 +79,7 @@ fun EvidenceCardsScreen(
     onBack: () -> Unit,
     onSkip: () -> Unit,
     onAddSelected: (List<EvidenceCardSeed>) -> Unit,
+    onTakePackaging: (EvidenceCardSeed) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedStore by remember { mutableStateOf(EVIDENCE_CARD_STORE_FILTERS.first()) }
@@ -230,7 +233,11 @@ fun EvidenceCardsScreen(
                     val (statusIcon, statusTint, statusLabel) = when (seedPack.overallSummary) {
                         EvidenceSummary.VERIFIED -> Triple(PcIconName.OK, PaperTokens.Success, "已核")
                         EvidenceSummary.PARTIAL -> Triple(PcIconName.WARNING, PaperTokens.Warning, "部分已核")
-                        EvidenceSummary.UNKNOWN -> Triple(PcIconName.WARNING, PaperTokens.Warning, "待核")
+                        EvidenceSummary.UNKNOWN -> Triple(
+                            PcIconName.WARNING,
+                            PaperTokens.Warning,
+                            PRESET_UNKNOWN_EVIDENCE_LABEL,
+                        )
                     }
                     Row(
                         modifier = Modifier.padding(bottom = 5.dp),
@@ -302,6 +309,7 @@ fun EvidenceCardsScreen(
                                     card = card,
                                     alreadyAdded = alreadyAdded,
                                     selected = isSelected,
+                                    isSubmitting = isSubmitting,
                                     isLast = index == cards.lastIndex,
                                     onToggle = {
                                         if (!alreadyAdded) {
@@ -312,6 +320,7 @@ fun EvidenceCardsScreen(
                                             }
                                         }
                                     },
+                                    onTakePackaging = { onTakePackaging(card) },
                                 )
                             }
                         }
@@ -421,90 +430,145 @@ private fun EvidenceCardRow(
     card: EvidenceCardSeed,
     alreadyAdded: Boolean,
     selected: Boolean,
+    isSubmitting: Boolean,
     isLast: Boolean,
     onToggle: () -> Unit,
+    onTakePackaging: () -> Unit,
 ) {
+    val hasUnknownEvidence = remember(card.evidence) {
+        card.evidence.any { it.status == EvidenceStatus.UNKNOWN }
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = !alreadyAdded, onClick = onToggle)
-                .defaultMinSize(minHeight = 66.dp)
                 .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ProductThumbnail(
-                imagePath = null,
-                brandIcon = card.brandIcon,
-                category = card.category,
-                size = 44.dp,
-                cornerRadius = PaperTokens.RadiusMd,
-            )
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !alreadyAdded, onClick = onToggle)
+                    .defaultMinSize(minHeight = 46.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = card.displayName,
-                    fontFamily = PaperTokens.UiFont,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 15.sp,
-                    lineHeight = 20.sp,
-                    color = PaperTokens.Foreground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                ProductThumbnail(
+                    imagePath = null,
+                    brandIcon = card.brandIcon,
+                    category = card.category,
+                    size = 44.dp,
+                    cornerRadius = PaperTokens.RadiusMd,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    card.stores.take(2).forEach { store ->
-                        PaperStoreTag(name = store)
-                    }
                     Text(
-                        text = formatCardSpecSummary(card.spec, card.category),
+                        text = card.displayName,
                         fontFamily = PaperTokens.UiFont,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
-                        color = PaperTokens.MutedForeground,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        color = PaperTokens.Foreground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        card.stores.take(2).forEach { store ->
+                            PaperStoreTag(name = store)
+                        }
+                        Text(
+                            text = formatCardSpecSummary(card.spec, card.category),
+                            fontFamily = PaperTokens.UiFont,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = PaperTokens.MutedForeground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                val (boxBg, iconName, iconTint, desc) = when {
+                    alreadyAdded -> Quadruple(
+                        PaperTokens.Success.copy(alpha = 0.14f),
+                        PcIconName.CHECK,
+                        PaperTokens.Success,
+                        "已加入清单",
+                    )
+                    selected -> Quadruple(
+                        PaperTokens.Brand.copy(alpha = 0.18f),
+                        PcIconName.CHECK,
+                        PaperTokens.Primary,
+                        "取消选择 ${card.displayName}",
+                    )
+                    else -> Quadruple(
+                        PaperTokens.Secondary,
+                        PcIconName.PLUS,
+                        PaperTokens.Foreground,
+                        "选择 ${card.displayName}",
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                        .background(boxBg)
+                        .semantics { contentDescription = desc },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PcIcon(name = iconName, size = 17.dp, tint = iconTint)
                 }
             }
 
-            val (boxBg, iconName, iconTint, desc) = when {
-                alreadyAdded -> Quadruple(
-                    PaperTokens.Success.copy(alpha = 0.14f),
-                    PcIconName.CHECK,
-                    PaperTokens.Success,
-                    "已加入清单",
-                )
-                selected -> Quadruple(
-                    PaperTokens.Brand.copy(alpha = 0.18f),
-                    PcIconName.CHECK,
-                    PaperTokens.Primary,
-                    "取消选择 ${card.displayName}",
-                )
-                else -> Quadruple(
-                    PaperTokens.Secondary,
-                    PcIconName.PLUS,
-                    PaperTokens.Foreground,
-                    "选择 ${card.displayName}",
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(PaperTokens.RadiusMd))
-                    .background(boxBg)
-                    .semantics { contentDescription = desc },
-                contentAlignment = Alignment.Center,
-            ) {
-                PcIcon(name = iconName, size = 17.dp, tint = iconTint)
+            // R7：预置卡包含 UNKNOWN 证据时，显式提示「未知 · 买到后拍包装核」并给「拍包装」入口
+            if (hasUnknownEvidence) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        PcIcon(name = PcIconName.WARNING, size = 13.dp, tint = PaperTokens.Warning)
+                        Text(
+                            text = PRESET_UNKNOWN_EVIDENCE_LABEL,
+                            fontFamily = PaperTokens.UiFont,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = PaperTokens.Warning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    PaperButton(
+                        onClick = onTakePackaging,
+                        primary = false,
+                        enabled = !isSubmitting,
+                        height = 30.dp,
+                        horizontalPadding = 10.dp,
+                    ) {
+                        PcIcon(name = PcIconName.IMAGE, size = 13.dp, tint = PaperTokens.Foreground)
+                        Text(
+                            text = "拍包装",
+                            fontFamily = PaperTokens.UiFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            color = PaperTokens.Foreground,
+                        )
+                    }
+                }
             }
         }
         if (isLast) {

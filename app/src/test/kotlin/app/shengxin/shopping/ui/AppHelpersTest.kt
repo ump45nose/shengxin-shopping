@@ -3,6 +3,7 @@ package app.shengxin.shopping.ui
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.EvidenceSource
+import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Item
 import app.shengxin.core.PriceLines
@@ -297,5 +298,46 @@ class AppHelpersTest {
         assertEquals("/件", CompareBasis.PER_PIECE.unitSuffix(Category.APPLIANCE))
         assertEquals("每片", CompareBasis.PER_PIECE.label(Category.WIPES))
         assertEquals("/片", CompareBasis.PER_PIECE.unitSuffix(Category.WIPES))
+    }
+
+    @Test
+    fun formatsPresetUnknownEvidenceStatusAndDeduplicatesPackagingHintNotes() {
+        assertTrue(isPresetUnknownEvidence(EvidenceSource.PRESET, EvidenceStatus.UNKNOWN))
+        assertFalse(isPresetUnknownEvidence(EvidenceSource.PACKAGING, EvidenceStatus.UNKNOWN))
+        assertFalse(isPresetUnknownEvidence(EvidenceSource.AI, EvidenceStatus.UNKNOWN))
+        assertFalse(isPresetUnknownEvidence(EvidenceSource.PRESET, EvidenceStatus.VERIFIED))
+
+        assertEquals(
+            "未知 · 买到后拍包装核",
+            formatEvidenceStatusLabel(EvidenceSource.PRESET, EvidenceStatus.UNKNOWN),
+        )
+        assertEquals(
+            "未知",
+            formatEvidenceStatusLabel(EvidenceSource.PACKAGING, EvidenceStatus.UNKNOWN),
+        )
+        assertEquals(
+            "待核",
+            formatEvidenceStatusLabel(EvidenceSource.AI, EvidenceStatus.PENDING),
+        )
+        assertEquals(
+            "已核",
+            formatEvidenceStatusLabel(EvidenceSource.PRESET, EvidenceStatus.VERIFIED),
+        )
+
+        // 预置 UNKNOWN 的备注若只是「买到后拍包装核」不重复展示；若有抽检补充说明则保留后半段
+        assertNull(formatEvidenceAdditionalNotes(EvidenceSource.PRESET, EvidenceStatus.UNKNOWN, null))
+        assertNull(formatEvidenceAdditionalNotes(EvidenceSource.PRESET, EvidenceStatus.UNKNOWN, "买到后拍包装核"))
+        assertEquals(
+            "上海市市场监管局抽检合格",
+            formatEvidenceAdditionalNotes(
+                EvidenceSource.PRESET,
+                EvidenceStatus.UNKNOWN,
+                "买到后拍包装核；上海市市场监管局抽检合格",
+            ),
+        )
+        assertEquals(
+            "与官方不符",
+            formatEvidenceAdditionalNotes(EvidenceSource.PACKAGING, EvidenceStatus.UNKNOWN, "与官方不符"),
+        )
     }
 }

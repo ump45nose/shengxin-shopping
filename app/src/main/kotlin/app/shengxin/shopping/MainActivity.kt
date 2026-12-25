@@ -323,6 +323,7 @@ private fun ShengxinRoot(
                     onBack = { viewModel.handleBack() },
                     onSkip = { viewModel.openList() },
                     onAddSelected = viewModel::addSelectedEvidenceCards,
+                    onTakePackaging = viewModel::openPackagingVerifyForEvidenceCard,
                 )
             }
 
@@ -491,6 +492,7 @@ private fun ShengxinRoot(
                         onEditNumber = viewModel::updateEvidenceNumber,
                         onTriggerAiLookup = viewModel::triggerAiEvidenceLookup,
                         onSaveNewProduct = viewModel::saveNewProductFromVerify,
+                        onConsumePackagingPrompt = viewModel::consumePackagingPrompt,
                     )
                 }
             }

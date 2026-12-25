@@ -88,6 +88,7 @@ import app.shengxin.shopping.ui.components.rememberLocalImageBitmap
 import app.shengxin.shopping.ui.computeRulerPosition
 import app.shengxin.shopping.ui.formatDaysUntilLabel
 import app.shengxin.shopping.ui.formatDeltaVsGood
+import app.shengxin.shopping.ui.formatEvidenceAdditionalNotes
 import app.shengxin.shopping.ui.formatFenToYuan
 import app.shengxin.shopping.ui.formatIntervalDays
 import app.shengxin.shopping.ui.formatItemModifiedLine
@@ -96,6 +97,7 @@ import app.shengxin.shopping.ui.formatQuoteTime
 import app.shengxin.shopping.ui.formatTotalAmount
 import app.shengxin.shopping.ui.formatUnitPrice
 import app.shengxin.shopping.ui.formatVerifiedEvidenceBadge
+import app.shengxin.shopping.ui.isPresetUnknownEvidence
 import app.shengxin.shopping.ui.label
 import app.shengxin.shopping.ui.parseYuanToFen
 import app.shengxin.shopping.ui.theme.PaperTokens
@@ -1794,12 +1796,15 @@ private fun EvidenceSectionList(
                 EvidenceStatus.PENDING -> Triple(PcIconName.CLOCK, PaperTokens.Info, "待核")
                 EvidenceStatus.VERIFIED -> Triple(PcIconName.OK, PaperTokens.Success, "已核")
             }
+            val isPresetUnknown = isPresetUnknownEvidence(entry.source, entry.status)
+            val extraNotes = formatEvidenceAdditionalNotes(entry.source, entry.status, entry.notes)
             val subText = buildList {
                 entry.number?.takeIf { it.isNotBlank() }?.let(::add)
                 if (entry.status == EvidenceStatus.VERIFIED) {
                     add(formatVerifiedEvidenceBadge(entry.source, entry.checkedBy, entry.checkedOn))
-                } else if (!entry.notes.isNullOrBlank()) {
-                    add(entry.notes!!)
+                } else {
+                    if (isPresetUnknown) add("买到后拍包装核")
+                    extraNotes?.let(::add)
                 }
             }.joinToString(" · ").ifEmpty { "—" }
 

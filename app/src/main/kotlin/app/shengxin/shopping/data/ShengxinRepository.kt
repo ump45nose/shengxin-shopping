@@ -135,6 +135,14 @@ data class PackagingScanResult(
     val totalRecognized: Int,
 )
 
+data class EvidenceLookupContext(
+    val category: Category,
+    val brand: String,
+    val productName: String,
+    val spec: Spec,
+    val evidence: List<Evidence>,
+)
+
 data class ItemSummary(
     val item: Item,
     val preferredProduct: Product?,
@@ -471,6 +479,37 @@ class ShengxinRepository(
     suspend fun hasActiveItems(): Boolean =
         db.itemDao().getActiveByFamily(currentFamilyId()).isNotEmpty()
 
+    suspend fun getEvidenceLookupContext(
+        itemId: String,
+        useAlternate: Boolean = false,
+    ): EvidenceLookupContext? {
+        val familyId = currentFamilyId()
+        val item = db.itemDao().getByIdAndFamily(itemId, familyId)
+            ?.takeIf { !it.deleted }
+            ?.toCore()
+            ?: return null
+        val preferred = item.preferredProductId?.let {
+            db.productDao().getByIdAndFamily(it, familyId)?.takeIf { p -> !p.deleted }?.toCore()
+        }
+        val alternate = item.alternateProductId?.let {
+            db.productDao().getByIdAndFamily(it, familyId)?.takeIf { p -> !p.deleted }?.toCore()
+        }
+        val active = (if (useAlternate) alternate else preferred) ?: preferred
+        val latestQuote = active?.let { prod ->
+            db.quoteDao().getLatestByItemAndProductAndFamily(item.id, prod.id, familyId)?.toCore()
+        }
+        val evidence = active?.let { prod ->
+            db.evidenceDao().getActiveByProductAndFamily(prod.id, familyId).map { it.toCore() }
+        }.orEmpty()
+        return EvidenceLookupContext(
+            category = item.category,
+            brand = active?.brand.orEmpty(),
+            productName = active?.name?.takeIf { it.isNotBlank() } ?: item.name,
+            spec = active?.spec ?: latestQuote?.spec ?: Spec(),
+            evidence = evidence,
+        )
+    }
+
     suspend fun addEvidenceCards(
         cards: List<EvidenceCardSeed>,
         checkedBy: String = EvidenceCardSeedPack.DEFAULT_CHECKED_BY,
@@ -498,68 +537,13 @@ class ShengxinRepository(
             val baseNow = Instant.now()
             cards.forEachIndexed { idx, card ->
                 if (!existingCardIds.add(card.id)) return@forEachIndexed
-                val now = baseNow.plusMillis(idx.toLong())
-                val product = Product(
+                val item = insertEvidenceCardLocked(
+                    card = card,
                     familyId = familyId,
-                    clientModifiedAt = now,
-                    serverSeq = null,
-                    updatedBy = actor,
-                    brand = card.brand,
-                    name = card.name,
-                    spec = card.spec,
-                    evidenceCardId = card.id,
-                    brandIcon = card.brandIcon,
+                    actor = actor,
+                    checkedBy = checkedBy,
+                    now = baseNow.plusMillis(idx.toLong()),
                 )
-                val item = Item(
-                    familyId = familyId,
-                    clientModifiedAt = now,
-                    serverSeq = null,
-                    updatedBy = actor,
-                    name = card.displayName,
-                    category = card.category,
-                    purchaseUnit = card.category.defaultPurchaseUnit(),
-                    basis = card.category.defaultBasis(),
-                    preferredProductId = product.id,
-                )
-                val productEntity = product.toEntity()
-                val itemEntity = item.toEntity()
-                db.productDao().upsert(productEntity)
-                enqueueProductLocked(productEntity)
-                db.itemDao().upsert(itemEntity)
-                enqueueItemLocked(itemEntity)
-
-                val entryByType = card.evidence.associateBy { it.type }
-                for (type in evidenceTypesFor(card.category)) {
-                    val entry = entryByType[type]
-                    val isVerified = entry != null &&
-                        entry.status == EvidenceStatus.VERIFIED &&
-                        runCatching {
-                            validateVerifiedSeed(entry.number, entry.excerpt, entry.sourceLink, entry.checkedOn)
-                        }.isSuccess
-                    val checkedOnDate = if (isVerified) {
-                        entry?.checkedOn?.let { runCatching { LocalDate.parse(it.trim()) }.getOrNull() }
-                    } else null
-                    val ev = Evidence(
-                        familyId = familyId,
-                        clientModifiedAt = now,
-                        serverSeq = null,
-                        updatedBy = actor,
-                        productId = product.id,
-                        type = type,
-                        status = if (isVerified) EvidenceStatus.VERIFIED else EvidenceStatus.UNKNOWN,
-                        source = EvidenceSource.PRESET,
-                        number = entry?.number,
-                        excerpt = if (isVerified) entry?.excerpt else null,
-                        sourceLink = if (isVerified) entry?.sourceLink else null,
-                        officialOpenedAt = if (isVerified) checkedOnDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant() else null,
-                        checkedBy = if (isVerified) checkedBy else null,
-                        checkedOn = checkedOnDate,
-                        notes = entry?.notes,
-                    )
-                    val evEntity = ev.toEntity()
-                    db.evidenceDao().upsert(evEntity)
-                    enqueueEvidenceLocked(evEntity)
-                }
                 createdItems.add(item)
             }
         }
@@ -567,6 +551,113 @@ class ShengxinRepository(
             notifyReminderDataChanged()
         }
         return createdItems
+    }
+
+    suspend fun ensureEvidenceCardItem(
+        card: EvidenceCardSeed,
+        checkedBy: String = EvidenceCardSeedPack.DEFAULT_CHECKED_BY,
+        updatedBy: String? = null,
+    ): Pair<Item, Boolean> {
+        val familyId = currentFamilyId()
+        val actor = resolveUpdatedBy(updatedBy)
+        var createdNew = false
+        val resolved = db.withTransaction {
+            val activeItems = db.itemDao().getActiveByFamily(familyId)
+            val productsById = db.productDao().getActiveByFamily(familyId).associateBy { it.id }
+            for (entity in activeItems) {
+                val prefCardId = entity.preferredProductId?.let { productsById[it]?.evidenceCardId }
+                if (prefCardId == card.id) {
+                    return@withTransaction entity.toCore() to false
+                }
+                val altCardId = entity.alternateProductId?.let { productsById[it]?.evidenceCardId }
+                if (altCardId == card.id) {
+                    return@withTransaction entity.toCore() to true
+                }
+            }
+            createdNew = true
+            insertEvidenceCardLocked(
+                card = card,
+                familyId = familyId,
+                actor = actor,
+                checkedBy = checkedBy,
+                now = Instant.now(),
+            ) to false
+        }
+        if (createdNew) {
+            notifyReminderDataChanged()
+        }
+        return resolved
+    }
+
+    private suspend fun insertEvidenceCardLocked(
+        card: EvidenceCardSeed,
+        familyId: String,
+        actor: String,
+        checkedBy: String,
+        now: Instant,
+    ): Item {
+        val product = Product(
+            familyId = familyId,
+            clientModifiedAt = now,
+            serverSeq = null,
+            updatedBy = actor,
+            brand = card.brand,
+            name = card.name,
+            spec = card.spec,
+            evidenceCardId = card.id,
+            brandIcon = card.brandIcon,
+        )
+        val item = Item(
+            familyId = familyId,
+            clientModifiedAt = now,
+            serverSeq = null,
+            updatedBy = actor,
+            name = card.displayName,
+            category = card.category,
+            purchaseUnit = card.category.defaultPurchaseUnit(),
+            basis = card.category.defaultBasis(),
+            preferredProductId = product.id,
+        )
+        val productEntity = product.toEntity()
+        val itemEntity = item.toEntity()
+        db.productDao().upsert(productEntity)
+        enqueueProductLocked(productEntity)
+        db.itemDao().upsert(itemEntity)
+        enqueueItemLocked(itemEntity)
+
+        val entryByType = card.evidence.associateBy { it.type }
+        for (type in evidenceTypesFor(card.category)) {
+            val entry = entryByType[type]
+            val isVerified = entry != null &&
+                entry.status == EvidenceStatus.VERIFIED &&
+                runCatching {
+                    validateVerifiedSeed(entry.number, entry.excerpt, entry.sourceLink, entry.checkedOn)
+                }.isSuccess
+            val checkedOnDate = if (isVerified) {
+                entry?.checkedOn?.let { runCatching { LocalDate.parse(it.trim()) }.getOrNull() }
+            } else null
+            val ev = Evidence(
+                familyId = familyId,
+                clientModifiedAt = now,
+                serverSeq = null,
+                updatedBy = actor,
+                productId = product.id,
+                type = type,
+                status = if (isVerified) EvidenceStatus.VERIFIED else EvidenceStatus.UNKNOWN,
+                source = EvidenceSource.PRESET,
+                number = entry?.number,
+                excerpt = if (isVerified) entry?.excerpt else null,
+                sourceLink = if (isVerified) entry?.sourceLink else null,
+                officialOpenedAt = if (isVerified) checkedOnDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant() else null,
+                checkedBy = if (isVerified) checkedBy else null,
+                checkedOn = checkedOnDate,
+                notes = entry?.notes,
+            )
+            val evEntity = ev.toEntity()
+            db.evidenceDao().upsert(evEntity)
+            enqueueEvidenceLocked(evEntity)
+        }
+        return item
     }
 
     suspend fun getItem(itemId: String): Item? =
