@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "shengxin-shopping"
-include(":core", ":app")
+include(":core", ":app", ":server")

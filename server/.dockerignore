@@ -1,0 +1,8 @@
+*
+!build/
+build/*
+!build/install/
+build/install/*
+!build/install/server/
+build/install/server/*
+!build/install/server/lib/
