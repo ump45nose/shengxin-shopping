@@ -31,7 +31,7 @@ import java.sql.Connection
 @Serializable internal data class Pull(val changes: List<Record>, val nextSince: Long, val hasMore: Boolean)
 
 private val tables = setOf("items", "products", "quotes", "evidence", "purchases")
-private data class Previous(val modified: Long, val seq: Long, val data: String)
+private data class Previous(val modified: Long, val seq: Long, val data: String, val deleted: Boolean)
 
 internal fun Connection.push(identity: Identity, changes: List<Change>): Pair<Results, Long?> {
     val family = identity.requireFamily()
@@ -40,11 +40,14 @@ internal fun Connection.push(identity: Identity, changes: List<Change>): Pair<Re
     val results = changes.map { change ->
         val (table, id, modified, deleted, data) = change
         val old = rows(
-            "SELECT modified,seq,data FROM records WHERE family_id=? AND kind=? AND id=?", family, table, id
-        ) { Previous(it.getLong(1), it.getLong(2), it.getString(3)) }.singleOrNull()
-        // 相同去重键为重试，保留上次的序号；更早的改动由客户端拉取新值。
-        if (old != null && modified <= old.modified) {
-            return@map Applied(table, id, modified == old.modified, old.seq)
+            "SELECT modified,seq,data,deleted FROM records WHERE family_id=? AND kind=? AND id=?", family, table, id
+        ) { Previous(it.getLong(1), it.getLong(2), it.getString(3), it.getBoolean(4)) }.singleOrNull()
+        if (old != null) {
+            if (modified < old.modified) return@map Applied(table, id, false, old.seq)
+            // 同一毫秒也可能有多次编辑，JSON 对象的字段顺序不影响内容。
+            if (modified == old.modified && deleted == old.deleted && data == Json.parseToJsonElement(old.data)) {
+                return@map Applied(table, id, true, old.seq)
+            }
         }
         val seq = rows("UPDATE families SET seq=seq+1 WHERE id=? RETURNING seq", family) {
             it.getLong(1)

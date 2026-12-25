@@ -174,6 +174,26 @@ class ServerTest {
         assertEquals("1", pull(c).str("nextSince"))
     }
 
+    @Test fun sameTimestampOnlyDeduplicatesIdenticalChanges() = api {
+        val a = register("alice")
+        val b = register("bob")
+        create(a)
+        join(b, invite(a).str("code"))
+        val first = change("id", 2, "甲")
+        val second = change("id", 2, "乙")
+        assertEquals("1", push(a, first).single().str("serverSeq"))
+        val results = push(b, first, second, second, change("id", 1, "旧"))
+        assertEquals(listOf("1", "2", "2", "2"), results.map { it.str("serverSeq") })
+        assertEquals(listOf("true", "true", "true", "false"), results.map { it.str("applied") })
+        val row = pull(a, 1).list("changes").single()
+        assertEquals("乙", row.name())
+        assertEquals("bob", row.str("updatedBy"))
+
+        val removed = change("id", 2, "乙", deleted = true)
+        assertEquals(listOf("3", "3"), push(a, removed, removed).map { it.str("serverSeq") })
+        assertEquals("true", pull(b, 2).list("changes").single().str("deleted"))
+    }
+
     @Test fun conflictRetryAndPurchaseTombstone() = api {
         val a = register("alice")
         create(a)
