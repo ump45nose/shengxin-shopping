@@ -52,6 +52,7 @@ class SyncManager(
     private val wsBaseReconnectDelayMs: Long = 5_000L,
     private val wsMaxReconnectDelayMs: Long = 60_000L,
     private val pullPageLimit: Int = 200,
+    private val onCancelAllReminders: (suspend () -> Unit)? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val _status = MutableStateFlow(initialStatusFor(sessionStore, networkMonitor))
@@ -215,9 +216,10 @@ class SyncManager(
             previous.user.id == resp.user.id &&
             previous.family?.id == resp.family?.id
 
-        // 若此前持有另一个账号或家庭的本地数据，切入新身份前彻底停同步并清库，防止串数据
+        // 若此前持有另一个账号或家庭的本地数据，切入新身份前彻底停同步、取消闹钟并清库，防止串数据
         if (previous != null && previous.family != null && !sameUserAndFamily) {
             stopSyncLocked(invalidateDbEpoch = true)
+            runCatching { onCancelAllReminders?.invoke() }
             repository.clearAllDataForLogout()
         }
 
@@ -351,9 +353,10 @@ class SyncManager(
         val current = sessionStore.session.value
         val baseUrl = sessionStore.serverUrl.value
 
-        // R2：先停掉所有同步并作废会话代号，等待进行中的同步结束/取消后再清库，杜绝旧拉取回写
+        // R2：先停掉所有同步并作废会话代号，等待进行中的同步结束/取消后再取消本机闹钟与清库
         sessionStore.clearSession()
         stopSyncLocked(invalidateDbEpoch = true)
+        runCatching { onCancelAllReminders?.invoke() }
 
         if (clearLocalData) {
             repository.clearAllDataForLogout()

@@ -8,19 +8,26 @@ import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.OcrLine
 import app.shengxin.core.ParsedQuote
+import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.parseScreenshot
+import app.shengxin.core.restockEstimate
 import app.shengxin.core.unitPrice
 import app.shengxin.shopping.ShengxinApp
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.LOCAL_NICKNAME
 import app.shengxin.shopping.data.PendingSyncInfo
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.extractSuspiciousSpecFields
 import app.shengxin.shopping.data.isAutoConfirmable
+import app.shengxin.shopping.reminder.ReminderNavigation
+import app.shengxin.shopping.reminder.ReminderPermissionHelper
+import app.shengxin.shopping.reminder.ReminderPermissionState
+import app.shengxin.shopping.reminder.ReminderScheduler
 import app.shengxin.shopping.share.OcrEngine
 import app.shengxin.shopping.share.QaScreenRoute
 import app.shengxin.shopping.share.ShareIntentParser
@@ -50,8 +57,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.math.BigDecimal
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+data class PurchasePrefill(
+    val priceFen: Long? = null,
+    val priceSuspicious: Boolean = false,
+    val priceSuspiciousReason: String? = null,
+    val spec: Spec = Spec(),
+    val suspiciousSpecFields: Map<SpecField, String> = emptyMap(),
+    val quantity: Int = 1,
+    val store: String? = null,
+    val screenshotPath: String? = null,
+)
 
 sealed interface AppScreen {
     data object Login : AppScreen
@@ -61,6 +80,7 @@ sealed interface AppScreen {
     data class ItemForm(
         val editingItemId: String? = null,
         val forPendingShare: Boolean = false,
+        val asPurchase: Boolean = false,
     ) : AppScreen
 
     data object SharePick : AppScreen
@@ -68,6 +88,12 @@ sealed interface AppScreen {
         val itemId: String,
         val useAlternate: Boolean = false,
         val focusToken: Int = 0,
+    ) : AppScreen
+
+    data class PurchaseLog(
+        val itemId: String,
+        val initialUseAlternate: Boolean = false,
+        val prefill: PurchasePrefill? = null,
     ) : AppScreen
 
     data class QaPreview(val route: QaScreenRoute) : AppScreen
@@ -82,6 +108,7 @@ sealed interface ServerCheckState {
 
 data class PendingShareState(
     val isRecognizing: Boolean = false,
+    val isPurchaseMode: Boolean = false,
     val screenshotPath: String? = null,
     val thumbnailPath: String? = null,
     val rawText: String? = null,
@@ -103,12 +130,15 @@ class MainViewModel internal constructor(
     private val repository: ShengxinRepository,
     private val ocrEngine: OcrEngine?,
     private val syncManager: SyncManager? = null,
+    private val reminderScheduler: ReminderScheduler? = null,
+    private val isXiaomiDevice: Boolean = ReminderPermissionHelper.isXiaomiDevice(),
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
         repository = (application as ShengxinApp).repository,
         ocrEngine = OcrEngine(application),
         syncManager = (application as ShengxinApp).syncManager,
+        reminderScheduler = (application as ShengxinApp).reminderScheduler,
     )
 
     private val _uiState = MutableStateFlow(AppUiState(screen = initialScreenFor(syncManager)))
@@ -140,6 +170,15 @@ class MainViewModel internal constructor(
 
     private val _familyInviteState = MutableStateFlow(FamilyInviteUiState())
     val familyInviteState: StateFlow<FamilyInviteUiState> = _familyInviteState.asStateFlow()
+
+    private val _reminderPermissions = MutableStateFlow(ReminderPermissionHelper.checkPermissions(application))
+    val reminderPermissions: StateFlow<ReminderPermissionState> = _reminderPermissions.asStateFlow()
+
+    private val _showXiaomiGuide = MutableStateFlow(false)
+    val showXiaomiGuide: StateFlow<Boolean> = _showXiaomiGuide.asStateFlow()
+
+    val isXiaomiPlatform: Boolean
+        get() = isXiaomiDevice
 
     private val detailRequest = MutableStateFlow<Pair<String, Boolean>?>(null)
 
@@ -187,10 +226,70 @@ class MainViewModel internal constructor(
 
     fun onForeground() {
         syncManager?.onForeground()
+        refreshReminderPermissions(reschedule = true)
     }
 
     fun onBackground() {
         syncManager?.onBackground()
+    }
+
+    fun refreshReminderPermissions(reschedule: Boolean = true) {
+        val prev = _reminderPermissions.value
+        val current = ReminderPermissionHelper.checkPermissions(getApplication())
+        _reminderPermissions.value = current
+        if (reschedule && current.isAvailable) {
+            viewModelScope.launch {
+                val scheduled = reminderScheduler?.rescheduleAll() ?: 0
+                if (scheduled > 0 || (!prev.isAvailable && current.isAvailable)) {
+                    maybeShowXiaomiGuide()
+                }
+            }
+        }
+    }
+
+    fun dismissXiaomiGuide() {
+        ReminderPermissionHelper.markXiaomiGuideShown(getApplication())
+        _showXiaomiGuide.value = false
+    }
+
+    fun openXiaomiGuide() {
+        _showXiaomiGuide.value = true
+    }
+
+    private fun maybeShowXiaomiGuide() {
+        if (!isXiaomiDevice) return
+        if (ReminderPermissionHelper.hasShownXiaomiGuide(getApplication())) return
+        if (!_reminderPermissions.value.isAvailable) return
+        _showXiaomiGuide.value = true
+    }
+
+    fun handleReminderNavigation(nav: ReminderNavigation) {
+        val currentSession = syncManager?.sessionStore?.session?.value
+        if (syncManager != null && (currentSession == null || !currentSession.hasValidToken || currentSession.family == null)) {
+            return
+        }
+        when (nav) {
+            is ReminderNavigation.OpenItem -> openItemDetail(nav.itemId)
+            is ReminderNavigation.OpenPurchaseLog -> openPurchaseLog(nav.itemId)
+        }
+    }
+
+    fun scheduleDebugReminder(itemId: String, minutes: Int = 2) {
+        val scheduler = reminderScheduler ?: return
+        val perms = ReminderPermissionHelper.checkPermissions(getApplication())
+        _reminderPermissions.value = perms
+        if (!perms.isAvailable) {
+            showToast("请先开启通知和精确闹钟权限")
+            return
+        }
+        viewModelScope.launch {
+            val triggerAtMs = scheduler.scheduleDebugReminder(itemId, minutes * 60_000L)
+            if (triggerAtMs != null) {
+                showToast("已设 ${minutes} 分钟后提醒（${formatTimeHms(triggerAtMs)}）")
+            } else {
+                showToast("设置提醒失败")
+            }
+        }
     }
 
     fun triggerManualSync() {
@@ -531,8 +630,16 @@ class MainViewModel internal constructor(
         _uiState.update { it.copy(screen = AppScreen.ItemList, pendingShare = null) }
     }
 
-    fun openNewItem(forPendingShare: Boolean = false) {
-        _uiState.update { it.copy(screen = AppScreen.ItemForm(editingItemId = null, forPendingShare = forPendingShare)) }
+    fun openNewItem(forPendingShare: Boolean = false, asPurchase: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.ItemForm(
+                    editingItemId = null,
+                    forPendingShare = forPendingShare,
+                    asPurchase = asPurchase,
+                )
+            )
+        }
     }
 
     fun openEditItem(itemId: String) {
@@ -548,6 +655,102 @@ class MainViewModel internal constructor(
                     useAlternate = useAlternate,
                 )
             )
+        }
+    }
+
+    fun openPurchaseLog(
+        itemId: String,
+        useAlternate: Boolean = false,
+        prefill: PurchasePrefill? = null,
+    ) {
+        detailRequest.value = itemId to useAlternate
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.PurchaseLog(
+                    itemId = itemId,
+                    initialUseAlternate = useAlternate,
+                    prefill = prefill,
+                ),
+                pendingShare = null,
+            )
+        }
+    }
+
+    fun setSharePurchaseMode(asPurchase: Boolean) {
+        _uiState.update { state ->
+            val pending = state.pendingShare ?: return@update state
+            state.copy(pendingShare = pending.copy(isPurchaseMode = asPurchase))
+        }
+    }
+
+    fun savePurchase(
+        itemId: String,
+        useAlternate: Boolean,
+        priceFen: Long,
+        quantity: Int,
+        date: LocalDate,
+        store: String?,
+        spec: Spec,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        if (priceFen <= 0L || quantity <= 0) return
+        viewModelScope.launch {
+            val item = repository.getItem(itemId) ?: return@launch
+            val effectiveSpec = spec.copy(quantity = quantity)
+            val calc = unitPrice(priceFen, effectiveSpec, item.basis) as? UnitPriceResult.Ok ?: return@launch
+            val product = repository.ensureProductForSlot(itemId, useAlternate = useAlternate) ?: return@launch
+            val actor = syncManager?.sessionStore?.session?.value?.user?.nickname
+                ?.takeIf { it.isNotBlank() }
+                ?: LOCAL_NICKNAME
+            val purchase = Purchase(
+                updatedBy = actor,
+                itemId = item.id,
+                productId = product.id,
+                spec = effectiveSpec,
+                priceFen = priceFen,
+                quantity = quantity,
+                unitPrice = calc.value,
+                date = date,
+                store = store?.trim()?.takeIf { it.isNotEmpty() },
+                recordedBy = actor,
+            )
+            repository.savePurchase(purchase)
+            // 清掉一次性分享预填，避免重组时重新填回旧值
+            _uiState.update { state ->
+                val screen = state.screen as? AppScreen.PurchaseLog
+                if (screen != null && screen.itemId == itemId && screen.prefill != null) {
+                    state.copy(screen = screen.copy(prefill = null))
+                } else {
+                    state
+                }
+            }
+            onSaved?.invoke()
+            showToast("已记一笔")
+            val allPurchases = itemDetail.value?.purchases.orEmpty() + purchase
+            if (restockEstimate(allPurchases, item.manualRestock) != null) {
+                maybeShowXiaomiGuide()
+            }
+        }
+    }
+
+    fun deletePurchase(purchaseId: String) {
+        viewModelScope.launch {
+            val deleted = repository.softDeletePurchase(purchaseId)
+            if (deleted != null) {
+                showToast("已删除记录")
+            }
+        }
+    }
+
+    fun updateManualRestock(itemId: String, manualRestock: LocalDate?) {
+        viewModelScope.launch {
+            val updated = repository.updateManualRestock(itemId, manualRestock)
+            if (updated != null) {
+                showToast(if (manualRestock != null) "已设置补货日" else "已恢复自动推算")
+                if (manualRestock != null) {
+                    maybeShowXiaomiGuide()
+                }
+            }
         }
     }
 
@@ -679,6 +882,29 @@ class MainViewModel internal constructor(
     fun selectShareTargetItem(itemId: String, useAlternate: Boolean = false) {
         val pending = _uiState.value.pendingShare ?: return
         if (pending.isRecognizing) return
+        if (pending.isPurchaseMode) {
+            viewModelScope.launch {
+                val item = repository.getItem(itemId) ?: return@launch
+                val parsed = pending.parsed ?: ParsedQuote(price = null, spec = emptyMap(), link = pending.link)
+                val parsedSpec = Spec.from(parsed.spec)
+                val prefill = PurchasePrefill(
+                    priceFen = parsed.price?.value?.takeIf { it > 0L },
+                    priceSuspicious = parsed.price?.suspicious == true,
+                    priceSuspiciousReason = parsed.price?.reason,
+                    spec = parsedSpec.copy(quantity = null),
+                    suspiciousSpecFields = extractSuspiciousSpecFields(parsed, item.basis),
+                    quantity = parsedSpec.quantity?.takeIf { it > 0 } ?: 1,
+                    store = pending.storeHint,
+                    screenshotPath = pending.screenshotPath,
+                )
+                openPurchaseLog(
+                    itemId = itemId,
+                    useAlternate = useAlternate,
+                    prefill = prefill,
+                )
+            }
+            return
+        }
         nextDraftSeq(itemId, useAlternate)
         viewModelScope.launch {
             var linkOnlyShare = false
@@ -925,6 +1151,10 @@ class MainViewModel internal constructor(
             }
             is AppScreen.ItemDetail -> {
                 openList()
+                true
+            }
+            is AppScreen.PurchaseLog -> {
+                openItemDetail(current.itemId, current.initialUseAlternate)
                 true
             }
         }

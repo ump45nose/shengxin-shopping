@@ -56,6 +56,7 @@ import java.math.BigDecimal
 fun ItemFormScreen(
     existingItem: Item?,
     forPendingShare: Boolean,
+    asPurchase: Boolean = false,
     onBack: () -> Unit,
     onSave: (
         name: String,
@@ -297,7 +298,11 @@ fun ItemFormScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (forPendingShare) "保存并算价" else "保存",
+                    text = when {
+                        forPendingShare && asPurchase -> "保存并记一笔"
+                        forPendingShare -> "保存并算价"
+                        else -> "保存"
+                    },
                     fontFamily = PaperTokens.UiFont,
                     fontWeight = FontWeight.Medium,
                     fontSize = 15.sp,

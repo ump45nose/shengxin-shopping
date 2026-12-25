@@ -83,9 +83,12 @@ import app.shengxin.shopping.ui.components.PaperStoreTag
 import app.shengxin.shopping.ui.components.ProductThumbnail
 import app.shengxin.shopping.ui.components.rememberLocalImageBitmap
 import app.shengxin.shopping.ui.computeRulerPosition
+import app.shengxin.shopping.ui.formatDaysUntilLabel
 import app.shengxin.shopping.ui.formatDeltaVsGood
 import app.shengxin.shopping.ui.formatFenToYuan
+import app.shengxin.shopping.ui.formatIntervalDays
 import app.shengxin.shopping.ui.formatItemModifiedLine
+import app.shengxin.shopping.ui.formatMonthDay
 import app.shengxin.shopping.ui.formatQuoteTime
 import app.shengxin.shopping.ui.formatTotalAmount
 import app.shengxin.shopping.ui.formatUnitPrice
@@ -110,6 +113,8 @@ fun ItemDetailScreen(
     onBack: () -> Unit,
     onSwitchSlot: (Boolean) -> Unit,
     onPromoteAlternateToPreferred: () -> Unit = {},
+    onOpenPurchaseLog: () -> Unit = {},
+    onScheduleDebugReminder: (() -> Unit)? = null,
     onEditItem: () -> Unit,
     onDeleteItem: () -> Unit,
     onCopyLink: (String) -> Unit,
@@ -441,6 +446,42 @@ fun ItemDetailScreen(
                         DropdownMenuItem(
                             text = {
                                 Text(
+                                    text = "记一笔",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.CALENDAR, size = 16.dp, tint = PaperTokens.Foreground)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenPurchaseLog()
+                            },
+                        )
+                        if (onScheduleDebugReminder != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "调试：2 分钟后提醒",
+                                        fontFamily = PaperTokens.UiFont,
+                                        fontSize = 14.sp,
+                                        color = PaperTokens.Primary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    PcIcon(name = PcIconName.CLOCK, size = 16.dp, tint = PaperTokens.Primary)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onScheduleDebugReminder()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Text(
                                     text = "编辑清单项",
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 14.sp,
@@ -624,6 +665,87 @@ fun ItemDetailScreen(
                                 .fillMaxWidth()
                                 .padding(top = if (heroState.previousQuoteLine != null) 18.dp else 28.dp),
                         )
+                    }
+                }
+
+                // 补货日与「记一笔」入口（记满 2 笔后显示推算的补货日期）
+                if (!isQaMode) {
+                    val restock = detail.restockEstimate
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 20.dp)
+                            .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                            .background(PaperTokens.Secondary)
+                            .clickable(role = Role.Button, onClick = onOpenPurchaseLog)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        PcIcon(
+                            name = PcIconName.CALENDAR,
+                            size = 18.dp,
+                            tint = PaperTokens.MutedForeground,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            if (restock != null) {
+                                val titleColor = when {
+                                    restock.daysUntil < 0L -> PaperTokens.Destructive
+                                    restock.daysUntil <= 3L -> PaperTokens.Warning
+                                    else -> PaperTokens.Foreground
+                                }
+                                Text(
+                                    text = "补货 ${formatMonthDay(restock.restockDate)} · ${formatDaysUntilLabel(restock.daysUntil)}",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp,
+                                    color = titleColor,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                )
+                                val sub = buildList {
+                                    restock.averageIntervalDays?.let { add(formatIntervalDays(it)) }
+                                    if (restock.isManual) add("手动")
+                                    add("已记 ${detail.purchases.size} 笔")
+                                }.joinToString(" · ")
+                                Text(
+                                    text = sub,
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 12.sp,
+                                    color = PaperTokens.MutedForeground,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                )
+                            } else {
+                                Text(
+                                    text = if (detail.purchases.isEmpty()) "尚未记录买入" else "已记 ${detail.purchases.size} 笔买入",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                                Text(
+                                    text = "记满 2 笔自动推算补货日和好价线",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 12.sp,
+                                    color = PaperTokens.MutedForeground,
+                                )
+                            }
+                        }
+                        PaperButton(
+                            onClick = onOpenPurchaseLog,
+                            primary = true,
+                            height = 36.dp,
+                            horizontalPadding = 14.dp,
+                        ) {
+                            Text(
+                                text = "记一笔",
+                                fontFamily = PaperTokens.UiFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = PaperTokens.PrimaryForeground,
+                            )
+                        }
                     }
                 }
 

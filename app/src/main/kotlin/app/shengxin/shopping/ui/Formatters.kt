@@ -3,6 +3,7 @@ package app.shengxin.shopping.ui
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.Verdict
 import app.shengxin.shopping.ui.theme.PcIconName
@@ -10,11 +11,14 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val quoteTimeFormat = DateTimeFormatter.ofPattern("MM/dd HH:mm")
 private val hmTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
+private val hmsTimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
+private val monthDayFormat = DateTimeFormatter.ofPattern("MM/dd")
 private val wholeNumberFormat = DecimalFormat("#,##0")
 private val decimalNumberFormat = DecimalFormat("#,##0.##")
 
@@ -57,6 +61,58 @@ fun formatQuoteTime(instant: Instant): String =
 
 fun formatTimeHm(epochMillis: Long): String =
     Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(hmTimeFormat)
+
+fun formatTimeHms(epochMillis: Long): String =
+    Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(hmsTimeFormat)
+
+fun formatMonthDay(date: LocalDate): String = date.format(monthDayFormat)
+
+fun formatDaysUntilLabel(daysUntil: Long): String = when {
+    daysUntil > 0L -> "$daysUntil 天后"
+    daysUntil == 0L -> "今天"
+    else -> "已过 ${-daysUntil} 天"
+}
+
+fun formatDaysUntilShort(daysUntil: Long): String = when {
+    daysUntil > 0L -> "$daysUntil 天"
+    daysUntil == 0L -> "今天"
+    else -> "过 ${-daysUntil} 天"
+}
+
+fun formatIntervalDays(days: Int): String = "每 $days 天"
+
+fun formatSpecSummary(spec: Spec, basis: CompareBasis): String {
+    val parts = buildList {
+        when (basis) {
+            CompareBasis.PER_100_PULLS -> {
+                spec.layers?.let { add("${it}层") }
+                spec.pulls?.let { add("${it}抽") }
+                (spec.packsPerUnit ?: spec.packs)?.let { add("${it}包") }
+            }
+            CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> {
+                spec.layers?.let { add("${it}层") }
+                spec.pulls?.let { add("${it}抽") }
+                (spec.packsPerUnit ?: spec.packs)?.let { add("${it}包") }
+                if (spec.lengthMm != null && spec.widthMm != null) {
+                    add("${spec.lengthMm}×${spec.widthMm}mm")
+                }
+            }
+            CompareBasis.PER_GRAM -> {
+                spec.grams?.let { add("${it}克") }
+                (spec.packsPerUnit ?: spec.packs)?.takeIf { it > 1 }?.let { add("${it}包") }
+            }
+            CompareBasis.PER_ML -> {
+                spec.milliliters?.let { add("${it}毫升") }
+                (spec.packsPerUnit ?: spec.packs)?.takeIf { it > 1 }?.let { add("${it}瓶") }
+            }
+            CompareBasis.PER_PIECE -> {
+                spec.pieces?.let { add("${it}片") }
+                (spec.packsPerUnit ?: spec.packs)?.takeIf { it > 1 }?.let { add("${it}包") }
+            }
+        }
+    }
+    return parts.joinToString(" · ")
+}
 
 fun formatItemModifiedLine(updatedBy: String, clientModifiedAt: Instant): String {
     val actor = updatedBy.trim().ifEmpty { "我" }

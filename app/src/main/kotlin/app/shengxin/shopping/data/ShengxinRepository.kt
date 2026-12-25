@@ -11,12 +11,14 @@ import app.shengxin.core.PriceLines
 import app.shengxin.core.Product
 import app.shengxin.core.Purchase
 import app.shengxin.core.Quote
+import app.shengxin.core.RestockEstimate
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.Verdict
 import app.shengxin.core.aggregate
 import app.shengxin.core.priceLines
+import app.shengxin.core.restockEstimate
 import app.shengxin.core.unitPrice
 import app.shengxin.core.verdict
 import app.shengxin.shopping.sync.PullResponseDto
@@ -35,6 +37,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
 const val LOCAL_FAMILY_ID = "local"
@@ -102,6 +105,7 @@ data class ItemSummary(
     val unitPrice: BigDecimal?,
     val verdict: Verdict?,
     val evidenceSummary: EvidenceSummary,
+    val restockEstimate: RestockEstimate? = null,
     val hasPendingDraft: Boolean = false,
     val hasPendingSync: Boolean = false,
 )
@@ -125,6 +129,9 @@ data class ItemDetailData(
     val evidenceSummary: EvidenceSummary,
     val purchases: List<Purchase>,
     val priceLines: PriceLines,
+    val restockEstimate: RestockEstimate? = null,
+    val preferredLatestQuote: Quote? = null,
+    val alternateLatestQuote: Quote? = null,
 )
 
 data class PushMarkResult(
@@ -137,6 +144,8 @@ class ShengxinRepository(
     private val db: ShengxinDatabase,
     familyIdFlow: Flow<String>? = null,
     private val onClearLocalMedia: (() -> Unit)? = null,
+    private val onReminderDataChanged: (suspend () -> Unit)? = null,
+    private val todayProvider: () -> LocalDate = { LocalDate.now() },
     private val identityProvider: () -> Pair<String, String> = { LOCAL_FAMILY_ID to LOCAL_NICKNAME },
 ) {
     private val boundFamilyIdFlow = MutableStateFlow<Flow<String>?>(familyIdFlow)
@@ -222,15 +231,18 @@ class ShengxinRepository(
                 val itemQuotes = quotesByItem[item.id].orEmpty()
                 val latestQuote = itemQuotes.firstOrNull { it.productId == item.preferredProductId }
                     ?: itemQuotes.firstOrNull()
-                val lines = priceLines(item.manualGood, item.manualUsual, purchasesByItem[item.id].orEmpty())
+                val itemPurchases = purchasesByItem[item.id].orEmpty()
+                val lines = priceLines(item.manualGood, item.manualUsual, itemPurchases)
                 val okPrice = latestQuote
                     ?.takeIf { it.priceFen > 0 }
                     ?.let { unitPrice(it.priceFen, it.spec, item.basis) as? UnitPriceResult.Ok }
                     ?.value
+                    ?: itemPurchases.firstOrNull()?.unitPrice
                 val itemVerdict = okPrice?.let { verdict(it, lines.goodLine, lines.usual) }
                 val summary = aggregate(product?.id?.let(evidenceByProduct::get).orEmpty())
+                val restock = restockEstimate(itemPurchases, item.manualRestock, todayProvider())
                 val quoteIds = itemQuotes.map { it.id }.toSet()
-                val purchaseIds = purchasesByItem[item.id].orEmpty().map { it.id }.toSet()
+                val purchaseIds = itemPurchases.map { it.id }.toSet()
                 val evidenceIds = buildSet {
                     item.preferredProductId?.let { evidenceByProduct[it].orEmpty().forEach { e -> add(e.id) } }
                     item.alternateProductId?.let { evidenceByProduct[it].orEmpty().forEach { e -> add(e.id) } }
@@ -244,6 +256,7 @@ class ShengxinRepository(
                         unitPrice = okPrice,
                         verdict = itemVerdict,
                         evidenceSummary = summary,
+                        restockEstimate = restock,
                     ),
                     quoteIds = quoteIds,
                     purchaseIds = purchaseIds,
@@ -302,14 +315,16 @@ class ShengxinRepository(
                 val alternate = item.alternateProductId?.let(products::get)
                 val activeProduct = if (useAlternate) alternate else preferred
                 val quotes = quoteEntities.map { it.toCore() }
-                val latestQuote = activeProduct?.let { prod ->
-                    quotes.firstOrNull { it.productId == prod.id }
-                } ?: if (!useAlternate) quotes.firstOrNull() else null
+                val preferredLatestQuote = preferred?.let { prod -> quotes.firstOrNull { it.productId == prod.id } }
+                    ?: quotes.firstOrNull()
+                val alternateLatestQuote = alternate?.let { prod -> quotes.firstOrNull { it.productId == prod.id } }
+                val latestQuote = if (useAlternate) alternateLatestQuote else preferredLatestQuote
                 val evidence = activeProduct?.id?.let { prodId ->
                     evidenceEntities.filter { it.productId == prodId }.map { it.toCore() }
                 }.orEmpty()
                 val purchases = purchaseEntities.map { it.toCore() }
                 val lines = priceLines(item.manualGood, item.manualUsual, purchases)
+                val restock = restockEstimate(purchases, item.manualRestock, todayProvider())
                 ItemDetailData(
                     item = item,
                     useAlternate = useAlternate,
@@ -323,6 +338,9 @@ class ShengxinRepository(
                     evidenceSummary = aggregate(evidence),
                     purchases = purchases,
                     priceLines = lines,
+                    restockEstimate = restock,
+                    preferredLatestQuote = preferredLatestQuote,
+                    alternateLatestQuote = alternateLatestQuote,
                 )
             }
 
@@ -392,6 +410,7 @@ class ShengxinRepository(
             db.itemDao().upsert(itemEntity)
             enqueueItemLocked(itemEntity)
         }
+        notifyReminderDataChanged()
         return item
     }
 
@@ -439,6 +458,31 @@ class ShengxinRepository(
                 }
             }
         }
+        notifyReminderDataChanged()
+        return updated
+    }
+
+    suspend fun updateManualRestock(
+        itemId: String,
+        manualRestock: LocalDate?,
+        updatedBy: String? = null,
+    ): Item? {
+        val familyId = currentFamilyId()
+        val existing = db.itemDao().getByIdAndFamily(itemId, familyId)?.takeIf { !it.deleted }?.toCore()
+            ?: return null
+        val actor = resolveUpdatedBy(updatedBy)
+        val updated = existing.copy(
+            familyId = familyId,
+            clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
+            updatedBy = actor,
+            manualRestock = manualRestock,
+        )
+        val entity = updated.toEntity()
+        db.withTransaction {
+            db.itemDao().upsert(entity)
+            enqueueItemLocked(entity)
+        }
+        notifyReminderDataChanged()
         return updated
     }
 
@@ -483,6 +527,7 @@ class ShengxinRepository(
             db.itemDao().upsert(deletedEntity)
             enqueueItemLocked(deletedEntity)
         }
+        notifyReminderDataChanged()
     }
 
     suspend fun ensureProductForSlot(itemId: String, useAlternate: Boolean): Product? {
@@ -631,7 +676,30 @@ class ShengxinRepository(
             db.purchaseDao().upsert(entity)
             enqueuePurchaseLocked(entity)
         }
+        notifyReminderDataChanged()
         return finalPurchase
+    }
+
+    suspend fun softDeletePurchase(purchaseId: String, updatedBy: String? = null): Purchase? {
+        val familyId = currentFamilyId()
+        val existing = db.purchaseDao().getById(purchaseId)
+            ?.takeIf { it.familyId == familyId && !it.deleted }
+            ?.toCore()
+            ?: return null
+        val actor = resolveUpdatedBy(updatedBy)
+        val deleted = existing.copy(
+            familyId = familyId,
+            deleted = true,
+            clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
+            updatedBy = actor,
+        )
+        val entity = deleted.toEntity()
+        db.withTransaction {
+            db.purchaseDao().upsert(entity)
+            enqueuePurchaseLocked(entity)
+        }
+        notifyReminderDataChanged()
+        return deleted
     }
 
     suspend fun saveDraft(
@@ -938,6 +1006,9 @@ class ShengxinRepository(
                 count++
             }
         }
+        if (count > 0) {
+            notifyReminderDataChanged()
+        }
         return count
     }
 
@@ -991,7 +1062,8 @@ class ShengxinRepository(
         page: PullResponseDto,
         expectedSessionEpoch: String? = null,
     ): Boolean {
-        return db.withTransaction {
+        var reminderTouched = false
+        val applied = db.withTransaction {
             if (expectedSessionEpoch != null) {
                 val currentEpoch = db.syncMetadataDao().get(META_SESSION_EPOCH)
                 if (currentEpoch != expectedSessionEpoch) {
@@ -1014,6 +1086,7 @@ class ShengxinRepository(
                         if (decoded.deleted) {
                             db.localQuoteDraftDao().deleteByItem(decoded.id)
                         }
+                        reminderTouched = true
                     }
                     SyncTables.PRODUCTS -> {
                         val existing = db.productDao().getById(change.id)
@@ -1042,6 +1115,7 @@ class ShengxinRepository(
                             continue
                         }
                         db.purchaseDao().upsert(SyncCodec.decodePurchase(change, familyId, existing?.takeIf { it.familyId == familyId }))
+                        reminderTouched = true
                     }
                 }
                 if (pending != null) {
@@ -1057,6 +1131,10 @@ class ShengxinRepository(
             db.syncMetadataDao().put(SyncMetadataEntity(META_LAST_SERVER_SEQ, nextSeq.toString()))
             true
         }
+        if (applied && reminderTouched) {
+            notifyReminderDataChanged()
+        }
+        return applied
     }
 
     suspend fun clearAllDataForLogout() {
@@ -1069,6 +1147,7 @@ class ShengxinRepository(
             }
             mediaPaths.addAll(db.productDao().getAllImagePaths())
 
+            db.localReminderDao().deleteAll()
             db.localQuoteDraftDao().deleteAll()
             db.localQuoteMediaDao().deleteAll()
             db.syncOutboxDao().deleteAll()
@@ -1153,6 +1232,10 @@ class ShengxinRepository(
                 queuedAt = existingQueuedAt ?: clientModifiedAt,
             )
         )
+    }
+
+    private suspend fun notifyReminderDataChanged() {
+        runCatching { onReminderDataChanged?.invoke() }
     }
 
     private fun nextModifiedInstant(previous: Instant): Instant {

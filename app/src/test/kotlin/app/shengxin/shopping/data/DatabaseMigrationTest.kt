@@ -113,6 +113,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_2_3,
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
             )
             .allowMainThreadQueries()
             .build()
@@ -233,6 +234,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_2_3,
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
             )
             .allowMainThreadQueries()
             .build()
@@ -343,6 +345,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_2_3,
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
             )
             .allowMainThreadQueries()
             .build()
@@ -380,6 +383,116 @@ class DatabaseMigrationTest {
             migratedDb.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    @Test
+    fun migratesV5ToV6PreservingAllTablesAndSupportingLocalReminders() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "shengxin_migration_v5_v6_${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val nowMs = 1766640000000L
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            createV5Schema(rawDb)
+            rawDb.execSQL(
+                """
+                INSERT INTO `products` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `brand`, `name`, `barcode`, `image`, `evidenceCardId`, `brandIcon`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('prod-v5', 'fam-5', $nowMs, 1, '妈妈', 0, '维达', '维达超韧抽纸', NULL, NULL, NULL, NULL, 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `items` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `name`, `category`, `purchaseUnit`, `basis`,
+                    `preferredProductId`, `alternateProductId`, `manualGood`, `manualUsual`, `manualRestock`
+                ) VALUES
+                    ('item-v5', 'fam-5', $nowMs, 2, '妈妈', 0, '维达超韧抽纸', 'TISSUE', '提', 'PER_100_PULLS', 'prod-v5', NULL, '1.55', '1.79', NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `purchases` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `itemId`, `productId`, `priceFen`, `quantity`, `unitPrice`, `date`, `store`, `recordedBy`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('pur-1', 'fam-5', $nowMs, 3, '妈妈', 0, 'item-v5', 'prod-v5', 4590, 1, '1.47', '2026-10-25', '山姆', '妈妈', 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                    ('pur-2', 'fam-5', ${nowMs + 10}, 4, '我', 0, 'item-v5', 'prod-v5', 4390, 1, '1.41', '2026-12-02', '京东自营', '我', 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `sync_outbox` (`tableName`, `recordId`, `clientModifiedAt`, `deleted`, `payloadJson`, `queuedAt`)
+                VALUES ('items', 'item-v5', $nowMs, 0, '{}', $nowMs)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `sync_metadata` (`key`, `value`)
+                VALUES ('last_server_seq', '4')
+                """.trimIndent()
+            )
+            rawDb.version = 5
+        } finally {
+            rawDb.close()
+        }
+
+        val migratedDb = Room.databaseBuilder(context, ShengxinDatabase::class.java, dbName)
+            .addMigrations(
+                ShengxinDatabase.MIGRATION_1_2,
+                ShengxinDatabase.MIGRATION_2_3,
+                ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val repo = ShengxinRepository(migratedDb) { "fam-5" to "我" }
+            val detail = repo.observeItemDetail("item-v5").first()
+            assertNotNull(detail)
+            assertEquals("维达超韧抽纸", detail.item.name)
+            assertEquals(2, detail.purchases.size)
+            assertEquals(4L, repo.getLastServerSeq())
+            assertEquals(1, repo.getAllOutbox().size)
+            assertTrue(migratedDb.localReminderDao().getAll().isEmpty())
+
+            // 升级后可读写本机闹钟表，退出清理时一并清空
+            val reminder = LocalReminderEntity(
+                itemId = "item-v5",
+                familyId = "fam-5",
+                itemName = "维达超韧抽纸",
+                restockDate = "2027-01-09",
+                triggerAtMs = nowMs + 86_400_000L,
+                snoozedUntilMs = null,
+                snoozedForRestockDate = null,
+                debugOverrideAtMs = null,
+                firedAtMs = null,
+                updatedAtMs = nowMs,
+            )
+            migratedDb.localReminderDao().upsert(reminder)
+            assertEquals(reminder, migratedDb.localReminderDao().getByItemId("item-v5"))
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    private fun createV5Schema(db: SQLiteDatabase) {
+        createV4Schema(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS `sync_outbox` (`tableName` TEXT NOT NULL, `recordId` TEXT NOT NULL, `clientModifiedAt` INTEGER NOT NULL, `deleted` INTEGER NOT NULL, `payloadJson` TEXT NOT NULL, `queuedAt` INTEGER NOT NULL, PRIMARY KEY(`tableName`, `recordId`))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_queuedAt` ON `sync_outbox` (`queuedAt`)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS `sync_metadata` (`key` TEXT NOT NULL, `value` TEXT NOT NULL, PRIMARY KEY(`key`))")
     }
 
     private fun createV1Tables(db: SQLiteDatabase) {

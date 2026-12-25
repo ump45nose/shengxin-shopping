@@ -24,8 +24,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.shengxin.core.Item
+import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.reminder.ReminderContract
+import app.shengxin.shopping.reminder.ReminderPermissionHelper
+import app.shengxin.shopping.reminder.ReminderPermissionState
 import app.shengxin.shopping.share.QaScreenRoute
 import app.shengxin.shopping.share.ShareIntentParser
 import app.shengxin.shopping.ui.AppScreen
@@ -38,8 +43,10 @@ import app.shengxin.shopping.ui.screens.ItemFormScreen
 import app.shengxin.shopping.ui.screens.ItemListScreen
 import app.shengxin.shopping.ui.screens.JoinFamilyScreen
 import app.shengxin.shopping.ui.screens.LoginScreen
+import app.shengxin.shopping.ui.screens.PurchaseLogScreen
 import app.shengxin.shopping.ui.screens.ServerConfigDialog
 import app.shengxin.shopping.ui.screens.ShareTargetScreen
+import app.shengxin.shopping.ui.screens.XiaomiReminderGuideDialog
 import app.shengxin.shopping.ui.theme.PaperTheme
 
 class MainActivity : ComponentActivity() {
@@ -61,6 +68,9 @@ class MainActivity : ComponentActivity() {
                     onCopyText = ::copyToClipboard,
                     onOpenLink = ::openExternalUrl,
                     onShareInvite = ::shareInviteText,
+                    onOpenReminderSettings = ::openReminderSettings,
+                    onOpenXiaomiAutoStart = ::openXiaomiAutoStart,
+                    onOpenXiaomiBattery = ::openXiaomiBattery,
                 )
             }
         }
@@ -69,6 +79,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.onForeground()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshReminderPermissions(reschedule = true)
     }
 
     override fun onStop() {
@@ -89,8 +104,33 @@ class MainActivity : ComponentActivity() {
                 return
             }
         }
+        ReminderContract.parseNavigation(intent)?.let { parsed ->
+            parsed.notificationId?.let { id ->
+                NotificationManagerCompat.from(this).cancel(id)
+            }
+            viewModel.handleReminderNavigation(parsed.navigation)
+            return
+        }
         ShareIntentParser.parseShare(intent)?.let { payload ->
             viewModel.handleShare(payload)
+        }
+    }
+
+    private fun openReminderSettings(state: ReminderPermissionState) {
+        if (!ReminderPermissionHelper.openRecommendedPermissionSettings(this, state)) {
+            viewModel.showToast("无法打开系统设置")
+        }
+    }
+
+    private fun openXiaomiAutoStart() {
+        if (!ReminderPermissionHelper.openXiaomiAutoStartSettings(this)) {
+            viewModel.showToast("无法打开自启动设置，请在系统设置中放行")
+        }
+    }
+
+    private fun openXiaomiBattery() {
+        if (!ReminderPermissionHelper.openXiaomiBatterySettings(this)) {
+            viewModel.showToast("无法打开省电策略，请在系统设置中选择无限制")
         }
     }
 
@@ -131,6 +171,9 @@ private fun ShengxinRoot(
     onCopyText: (label: String, text: String, toast: String) -> Unit,
     onOpenLink: (String) -> Unit,
     onShareInvite: (familyName: String, code: String) -> Unit,
+    onOpenReminderSettings: (ReminderPermissionState) -> Unit,
+    onOpenXiaomiAutoStart: () -> Unit,
+    onOpenXiaomiBattery: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val summaries by viewModel.itemSummaries.collectAsStateWithLifecycle()
@@ -143,6 +186,8 @@ private fun ShengxinRoot(
     val authForm by viewModel.authForm.collectAsStateWithLifecycle()
     val joinFamilyState by viewModel.joinFamilyState.collectAsStateWithLifecycle()
     val familyInviteState by viewModel.familyInviteState.collectAsStateWithLifecycle()
+    val reminderPermissions by viewModel.reminderPermissions.collectAsStateWithLifecycle()
+    val showXiaomiGuide by viewModel.showXiaomiGuide.collectAsStateWithLifecycle()
 
     var showListServerDialog by remember { mutableStateOf(false) }
 
@@ -211,12 +256,16 @@ private fun ShengxinRoot(
                     syncStatus = syncStatus,
                     pendingSyncInfo = pendingSyncInfo,
                     isAuthenticatedFamily = session?.let { it.hasValidToken && it.family != null } == true,
+                    reminderPermissionState = reminderPermissions,
+                    isXiaomiDevice = viewModel.isXiaomiPlatform,
                     onRetrySync = viewModel::triggerManualSync,
                     onOpenFamilyInvite = viewModel::openFamilyInvite,
                     onOpenServerConfig = {
                         viewModel.checkServerHealth(null)
                         showListServerDialog = true
                     },
+                    onOpenReminderSettings = { onOpenReminderSettings(reminderPermissions) },
+                    onOpenXiaomiGuide = viewModel::openXiaomiGuide,
                     onLogout = viewModel::logoutFromFamily,
                 )
             }
@@ -235,6 +284,7 @@ private fun ShengxinRoot(
                     ItemFormScreen(
                         existingItem = existingItem,
                         forPendingShare = screen.forPendingShare,
+                        asPurchase = screen.asPurchase,
                         onBack = { viewModel.handleBack() },
                         onSave = { name, category, unit, basis, good, usual ->
                             viewModel.saveItemForm(
@@ -260,7 +310,13 @@ private fun ShengxinRoot(
                         summaries = summaries,
                         onBack = { viewModel.openList() },
                         onSelectItem = { itemId -> viewModel.selectShareTargetItem(itemId) },
-                        onCreateNewItem = { viewModel.openNewItem(forPendingShare = true) },
+                        onCreateNewItem = {
+                            viewModel.openNewItem(
+                                forPendingShare = true,
+                                asPurchase = pending.isPurchaseMode,
+                            )
+                        },
+                        onTogglePurchaseMode = viewModel::setSharePurchaseMode,
                     )
                 }
             }
@@ -279,6 +335,12 @@ private fun ShengxinRoot(
                         onPromoteAlternateToPreferred = {
                             viewModel.promoteAlternateToPreferred(currentDetail.item.id)
                         },
+                        onOpenPurchaseLog = {
+                            viewModel.openPurchaseLog(currentDetail.item.id, currentDetail.useAlternate)
+                        },
+                        onScheduleDebugReminder = if (BuildConfig.DEBUG) {
+                            { viewModel.scheduleDebugReminder(currentDetail.item.id, minutes = 2) }
+                        } else null,
                         onEditItem = { viewModel.openEditItem(currentDetail.item.id) },
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
@@ -309,6 +371,36 @@ private fun ShengxinRoot(
                         },
                         onDiscardDraft = {
                             viewModel.discardDraft(currentDetail.item.id, currentDetail.useAlternate)
+                        },
+                    )
+                }
+            }
+
+            is AppScreen.PurchaseLog -> {
+                val currentDetail = detail
+                if (currentDetail != null && currentDetail.item.id == screen.itemId) {
+                    val actorName = session?.user?.nickname?.takeIf { it.isNotBlank() } ?: LOCAL_NICKNAME
+                    PurchaseLogScreen(
+                        detail = currentDetail,
+                        initialUseAlternate = screen.initialUseAlternate,
+                        prefill = screen.prefill,
+                        actorNickname = actorName,
+                        onBack = { viewModel.handleBack() },
+                        onSavePurchase = { alt, fen, qty, date, store, spec, onSaved ->
+                            viewModel.savePurchase(
+                                itemId = currentDetail.item.id,
+                                useAlternate = alt,
+                                priceFen = fen,
+                                quantity = qty,
+                                date = date,
+                                store = store,
+                                spec = spec,
+                                onSaved = onSaved,
+                            )
+                        },
+                        onDeletePurchase = viewModel::deletePurchase,
+                        onUpdateManualRestock = { date ->
+                            viewModel.updateManualRestock(currentDetail.item.id, date)
                         },
                     )
                 }
@@ -372,6 +464,14 @@ private fun ShengxinRoot(
                     viewModel.saveServerUrl(url)
                     showListServerDialog = false
                 },
+            )
+        }
+
+        if (showXiaomiGuide) {
+            XiaomiReminderGuideDialog(
+                onOpenAutoStart = onOpenXiaomiAutoStart,
+                onOpenBatterySettings = onOpenXiaomiBattery,
+                onDismiss = viewModel::dismissXiaomiGuide,
             )
         }
 

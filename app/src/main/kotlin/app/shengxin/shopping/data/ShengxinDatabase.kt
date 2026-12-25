@@ -18,8 +18,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LocalQuoteDraftEntity::class,
         SyncOutboxEntity::class,
         SyncMetadataEntity::class,
+        LocalReminderEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class ShengxinDatabase : RoomDatabase() {
@@ -32,6 +33,7 @@ abstract class ShengxinDatabase : RoomDatabase() {
     abstract fun localQuoteDraftDao(): LocalQuoteDraftDao
     abstract fun syncOutboxDao(): SyncOutboxDao
     abstract fun syncMetadataDao(): SyncMetadataDao
+    abstract fun localReminderDao(): LocalReminderDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -198,10 +200,34 @@ abstract class ShengxinDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_reminders` (
+                        `itemId` TEXT NOT NULL,
+                        `familyId` TEXT NOT NULL,
+                        `itemName` TEXT NOT NULL,
+                        `restockDate` TEXT NOT NULL,
+                        `triggerAtMs` INTEGER NOT NULL,
+                        `snoozedUntilMs` INTEGER,
+                        `snoozedForRestockDate` TEXT,
+                        `debugOverrideAtMs` INTEGER,
+                        `firedAtMs` INTEGER,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`itemId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_reminders_familyId` ON `local_reminders` (`familyId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_reminders_triggerAtMs` ON `local_reminders` (`triggerAtMs`)")
+            }
+        }
+
         fun open(context: Context): ShengxinDatabase = Room.databaseBuilder(
             context.applicationContext,
             ShengxinDatabase::class.java,
             "shengxin_local.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
     }
 }

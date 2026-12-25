@@ -57,6 +57,7 @@ fun ShareTargetScreen(
     onBack: () -> Unit,
     onSelectItem: (String) -> Unit,
     onCreateNewItem: () -> Unit,
+    onTogglePurchaseMode: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val shotBitmap = rememberLocalImageBitmap(pending.screenshotPath, maxDim = 360)
@@ -185,6 +186,30 @@ fun ShareTargetScreen(
                 )
             }
 
+            // 报价 / 买入（记一笔）模式切换，默认报价（不回退阶段 1 路径）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(PaperTokens.Muted)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                ShareModeTab(
+                    text = "算价（报价）",
+                    selected = !pending.isPurchaseMode,
+                    onClick = { onTogglePurchaseMode(false) },
+                    modifier = Modifier.weight(1f),
+                )
+                ShareModeTab(
+                    text = "这是买入（记一笔）",
+                    selected = pending.isPurchaseMode,
+                    onClick = { onTogglePurchaseMode(true) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
             if (summaries.isEmpty()) {
                 Column(
                     modifier = Modifier
@@ -295,6 +320,42 @@ fun ShareTargetScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ShareModeTab(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(PaperTokens.RadiusMd)
+    Box(
+        modifier = modifier
+            .height(32.dp)
+            .then(
+                if (selected) {
+                    Modifier
+                        .shadow(1.dp, shape, ambientColor = Color(0x14141413), spotColor = Color(0x14141413))
+                        .clip(shape)
+                        .background(PaperTokens.Card)
+                } else {
+                    Modifier.clip(shape)
+                }
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontFamily = PaperTokens.UiFont,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            fontSize = 13.sp,
+            color = if (selected) PaperTokens.Foreground else PaperTokens.SubtleForeground,
+            maxLines = 1,
+        )
     }
 }
 

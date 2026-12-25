@@ -44,11 +44,15 @@ import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Verdict
 import app.shengxin.shopping.data.ItemSummary
 import app.shengxin.shopping.data.PendingSyncInfo
+import app.shengxin.shopping.reminder.ReminderPermissionState
 import app.shengxin.shopping.sync.SyncStatusState
+import app.shengxin.shopping.ui.components.PaperAlertBanner
 import app.shengxin.shopping.ui.components.PaperButton
 import app.shengxin.shopping.ui.components.PaperIconButton
 import app.shengxin.shopping.ui.components.PaperSectionHeader
 import app.shengxin.shopping.ui.components.ProductThumbnail
+import app.shengxin.shopping.ui.formatDaysUntilShort
+import app.shengxin.shopping.ui.formatMonthDay
 import app.shengxin.shopping.ui.formatTimeHm
 import app.shengxin.shopping.ui.formatUnitPrice
 import app.shengxin.shopping.ui.label
@@ -56,6 +60,8 @@ import app.shengxin.shopping.ui.theme.PaperTokens
 import app.shengxin.shopping.ui.theme.PcIcon
 import app.shengxin.shopping.ui.theme.PcIconName
 import app.shengxin.shopping.ui.unitSuffix
+
+private const val RUNNING_LOW_DAYS_THRESHOLD = 7L
 
 @Composable
 fun ItemListScreen(
@@ -66,13 +72,27 @@ fun ItemListScreen(
     syncStatus: SyncStatusState? = null,
     pendingSyncInfo: PendingSyncInfo = PendingSyncInfo(),
     isAuthenticatedFamily: Boolean = false,
+    reminderPermissionState: ReminderPermissionState = ReminderPermissionState(),
+    isXiaomiDevice: Boolean = false,
     onRetrySync: () -> Unit = {},
     onOpenFamilyInvite: () -> Unit = {},
     onOpenServerConfig: () -> Unit = {},
+    onOpenReminderSettings: () -> Unit = {},
+    onOpenXiaomiGuide: () -> Unit = {},
     onLogout: () -> Unit = {},
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val showOfflineBanner = isAuthenticatedFamily && syncStatus?.showOfflineBanner == true
+    val showReminderUnavailableBanner = !reminderPermissionState.isAvailable
+    val runningLow = remember(summaries) {
+        summaries
+            .filter { it.restockEstimate != null && it.restockEstimate.daysUntil <= RUNNING_LOW_DAYS_THRESHOLD }
+            .sortedBy { it.restockEstimate!!.daysUntil }
+    }
+    val runningLowIds = remember(runningLow) { runningLow.map { it.item.id }.toSet() }
+    val restItems = remember(summaries, runningLowIds) {
+        summaries.filter { it.item.id !in runningLowIds }
+    }
 
     Column(
         modifier = modifier
@@ -173,6 +193,25 @@ fun ItemListScreen(
                                 onOpenServerConfig()
                             },
                         )
+                        if (isXiaomiDevice) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "小米提醒设置",
+                                        fontFamily = PaperTokens.UiFont,
+                                        fontSize = 14.sp,
+                                        color = PaperTokens.Foreground,
+                                    )
+                                },
+                                leadingIcon = {
+                                    PcIcon(name = PcIconName.CLOCK, size = 16.dp, tint = PaperTokens.Foreground)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenXiaomiGuide()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -193,6 +232,20 @@ fun ItemListScreen(
                     }
                 }
             }
+        }
+
+        if (showReminderUnavailableBanner) {
+            PaperAlertBanner(
+                message = reminderPermissionState.unavailableMessage(),
+                actionLabel = "去授权",
+                onAction = onOpenReminderSettings,
+                modifier = Modifier.padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = if (showOfflineBanner) 8.dp else 12.dp,
+                ),
+            )
         }
 
         if (showOfflineBanner && syncStatus != null) {
@@ -218,21 +271,49 @@ fun ItemListScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
             ) {
-                item(key = "section_rest") {
-                    PaperSectionHeader(
-                        icon = PcIconName.STACK,
-                        title = "其余",
-                    )
+                if (runningLow.isNotEmpty()) {
+                    item(key = "section_running_low") {
+                        PaperSectionHeader(
+                            icon = PcIconName.CLOCK,
+                            title = "快用完",
+                        )
+                    }
+                    itemsIndexed(
+                        items = runningLow,
+                        key = { _, row -> "low_${row.item.id}" },
+                    ) { index, summary ->
+                        ItemSummaryRow(
+                            summary = summary,
+                            isLast = index == runningLow.lastIndex,
+                            emphasizeRestockDays = true,
+                            onClick = { onSelectItem(summary.item.id) },
+                        )
+                    }
+                    if (restItems.isNotEmpty()) {
+                        item(key = "section_gap") {
+                            Spacer(Modifier.height(22.dp))
+                        }
+                    }
                 }
-                itemsIndexed(
-                    items = summaries,
-                    key = { _, row -> row.item.id },
-                ) { index, summary ->
-                    ItemSummaryRow(
-                        summary = summary,
-                        isLast = index == summaries.lastIndex,
-                        onClick = { onSelectItem(summary.item.id) },
-                    )
+
+                if (restItems.isNotEmpty()) {
+                    item(key = "section_rest") {
+                        PaperSectionHeader(
+                            icon = PcIconName.STACK,
+                            title = "其余",
+                        )
+                    }
+                    itemsIndexed(
+                        items = restItems,
+                        key = { _, row -> row.item.id },
+                    ) { index, summary ->
+                        ItemSummaryRow(
+                            summary = summary,
+                            isLast = index == restItems.lastIndex,
+                            emphasizeRestockDays = false,
+                            onClick = { onSelectItem(summary.item.id) },
+                        )
+                    }
                 }
             }
         }
@@ -370,6 +451,7 @@ fun ItemSummaryRow(
     isLast: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    emphasizeRestockDays: Boolean = false,
 ) {
     val display = resolveSummaryRowDisplay(summary)
     Column(modifier = modifier.fillMaxWidth()) {
@@ -415,12 +497,85 @@ fun ItemSummaryRow(
                 }
             }
 
-            Text(
-                text = "—",
-                fontFamily = PaperTokens.UiFont,
-                fontSize = 13.sp,
-                color = PaperTokens.MutedForeground,
-            )
+            val restock = summary.restockEstimate
+            if (restock == null) {
+                Text(
+                    text = "—",
+                    fontFamily = PaperTokens.UiFont,
+                    fontSize = 13.sp,
+                    color = PaperTokens.MutedForeground,
+                )
+            } else if (emphasizeRestockDays) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    val primaryColor = if (restock.daysUntil < 0L) PaperTokens.Destructive else PaperTokens.Foreground
+                    if (restock.daysUntil > 0L) {
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = restock.daysUntil.toString(),
+                                fontFamily = PaperTokens.DisplayFont,
+                                fontWeight = FontWeight.Normal,
+                                fontSize = 26.sp,
+                                lineHeight = 26.sp,
+                                color = primaryColor,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                            )
+                            Text(
+                                text = "天",
+                                fontFamily = PaperTokens.UiFont,
+                                fontSize = 12.sp,
+                                color = PaperTokens.MutedForeground,
+                                modifier = Modifier.padding(bottom = 2.dp),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = formatDaysUntilShort(restock.daysUntil),
+                            fontFamily = PaperTokens.UiFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.sp,
+                            color = primaryColor,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                    Text(
+                        text = formatMonthDay(restock.restockDate),
+                        fontFamily = PaperTokens.UiFont,
+                        fontSize = 12.sp,
+                        lineHeight = 14.sp,
+                        color = PaperTokens.MutedForeground,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = formatMonthDay(restock.restockDate),
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        lineHeight = 18.sp,
+                        color = PaperTokens.Foreground,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                    Text(
+                        text = formatDaysUntilShort(restock.daysUntil),
+                        fontFamily = PaperTokens.UiFont,
+                        fontSize = 12.sp,
+                        lineHeight = 15.sp,
+                        color = PaperTokens.MutedForeground,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
         }
         if (isLast) {
             HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)

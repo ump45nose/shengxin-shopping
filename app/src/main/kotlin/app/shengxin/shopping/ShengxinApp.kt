@@ -6,6 +6,8 @@ import app.shengxin.shopping.data.LOCAL_FAMILY_ID
 import app.shengxin.shopping.data.LOCAL_NICKNAME
 import app.shengxin.shopping.data.ShengxinDatabase
 import app.shengxin.shopping.data.ShengxinRepository
+import app.shengxin.shopping.reminder.AndroidAlarmPlatform
+import app.shengxin.shopping.reminder.ReminderScheduler
 import app.shengxin.shopping.sync.AndroidNetworkMonitor
 import app.shengxin.shopping.sync.EncryptedSessionStore
 import app.shengxin.shopping.sync.SessionStore
@@ -21,6 +23,14 @@ class ShengxinApp : Application() {
     val appScope: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     val sessionStore: SessionStore by lazy { EncryptedSessionStore(this) }
     val database: ShengxinDatabase by lazy { ShengxinDatabase.open(this) }
+    val alarmPlatform: AndroidAlarmPlatform by lazy { AndroidAlarmPlatform(this) }
+    val reminderScheduler: ReminderScheduler by lazy {
+        ReminderScheduler(
+            db = database,
+            platform = alarmPlatform,
+            activeFamilyIdProvider = { sessionStore.session.value?.family?.id },
+        )
+    }
     val repository: ShengxinRepository by lazy {
         ShengxinRepository(
             db = database,
@@ -34,6 +44,7 @@ class ShengxinApp : Application() {
                 .map { it?.family?.id ?: LOCAL_FAMILY_ID }
                 .distinctUntilChanged(),
             onClearLocalMedia = { ImageStorage.clearAllLocalMedia(this) },
+            onReminderDataChanged = { reminderScheduler.rescheduleAll() },
         )
     }
     val apiClient: ShengxinApiClient by lazy { ShengxinApiClient() }
@@ -45,6 +56,12 @@ class ShengxinApp : Application() {
             apiClient = apiClient,
             networkMonitor = networkMonitor,
             scope = appScope,
+            onCancelAllReminders = { reminderScheduler.cancelAll() },
         ).also { it.start() }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        alarmPlatform.ensureNotificationChannel()
     }
 }

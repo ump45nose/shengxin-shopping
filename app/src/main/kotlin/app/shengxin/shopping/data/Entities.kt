@@ -218,6 +218,24 @@ data class SyncMetadataEntity(
     val value: String,
 )
 
+// 本机私有表（不同步）：保存各清单项的补货精确闹钟与推后状态，退出登录时清空，开机/升级后据此恢复
+@Entity(
+    tableName = "local_reminders",
+    indices = [Index("familyId"), Index("triggerAtMs")],
+)
+data class LocalReminderEntity(
+    @PrimaryKey val itemId: String,
+    val familyId: String,
+    val itemName: String,
+    val restockDate: String,
+    val triggerAtMs: Long,
+    val snoozedUntilMs: Long? = null,
+    val snoozedForRestockDate: String? = null,
+    val debugOverrideAtMs: Long? = null,
+    val firedAtMs: Long? = null,
+    val updatedAtMs: Long,
+)
+
 data class QuoteDraft(
     val itemId: String,
     val productId: String,

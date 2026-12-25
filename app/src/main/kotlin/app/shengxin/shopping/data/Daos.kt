@@ -29,6 +29,9 @@ interface ItemDao {
     @Query("SELECT * FROM items WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<ItemEntity>
 
+    @Query("SELECT * FROM items WHERE familyId = :familyId AND deleted = 0 ORDER BY clientModifiedAt DESC")
+    suspend fun getActiveByFamily(familyId: String): List<ItemEntity>
+
     @Query("UPDATE items SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
     suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
 
@@ -155,6 +158,12 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchases WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<PurchaseEntity>
 
+    @Query("SELECT * FROM purchases WHERE familyId = :familyId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
+    suspend fun getActiveByFamily(familyId: String): List<PurchaseEntity>
+
+    @Query("SELECT * FROM purchases WHERE itemId = :itemId AND familyId = :familyId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
+    suspend fun getActiveByItemAndFamily(itemId: String, familyId: String): List<PurchaseEntity>
+
     @Query("UPDATE purchases SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
     suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
 
@@ -246,5 +255,29 @@ interface SyncMetadataDao {
     suspend fun delete(key: String)
 
     @Query("DELETE FROM sync_metadata")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface LocalReminderDao {
+    @Query("SELECT * FROM local_reminders")
+    fun observeAll(): Flow<List<LocalReminderEntity>>
+
+    @Query("SELECT * FROM local_reminders")
+    suspend fun getAll(): List<LocalReminderEntity>
+
+    @Query("SELECT * FROM local_reminders WHERE familyId = :familyId")
+    suspend fun getAllByFamily(familyId: String): List<LocalReminderEntity>
+
+    @Query("SELECT * FROM local_reminders WHERE itemId = :itemId LIMIT 1")
+    suspend fun getByItemId(itemId: String): LocalReminderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LocalReminderEntity)
+
+    @Query("DELETE FROM local_reminders WHERE itemId = :itemId")
+    suspend fun deleteByItemId(itemId: String)
+
+    @Query("DELETE FROM local_reminders")
     suspend fun deleteAll()
 }
