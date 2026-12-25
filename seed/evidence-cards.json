@@ -1,0 +1,358 @@
+{
+  "version": 1,
+  "checkedBy": "省心购物整理",
+  "cards": [
+    {
+      "id": "tempo-hygiene-wipes",
+      "category": "WIPES",
+      "brand": "得宝",
+      "name": "卫生湿巾 48片",
+      "spec": {
+        "pieces": 48
+      },
+      "stores": [],
+      "brandIcon": "tempo.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "消毒产品卫生许可证（或备案）",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核；上海市市场监督管理局 2022-11-08 抽检公告列出该款，净含量所检项目符合相关标准"
+        }
+      ]
+    },
+    {
+      "id": "heart-bt910-toilet",
+      "category": "TOILET_PAPER",
+      "brand": "心相印",
+      "name": "卫生纸 BT910",
+      "spec": {
+        "layers": 4,
+        "grams": 140,
+        "packs": 10,
+        "lengthMm": 140,
+        "widthMm": 105
+      },
+      "stores": [],
+      "brandIcon": "hengan-heart.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "生产许可证",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核；福建省市场监督管理局 2023-02-27 抽检公告列出该批，结果：合格"
+        }
+      ]
+    },
+    {
+      "id": "hema-hanging-kitchen",
+      "category": "KITCHEN_PAPER",
+      "brand": "盒马",
+      "name": "悬挂式多功能厨房纸巾",
+      "spec": {
+        "pulls": 180
+      },
+      "stores": [
+        "盒马"
+      ],
+      "brandIcon": "hema.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "生产许可证",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核；上海市市场监督管理局 2026-02-13 抽检公告列出该批，净含量所检项目符合相关标准"
+        }
+      ]
+    },
+    {
+      "id": "vinda-v4028-roll",
+      "category": "TOILET_PAPER",
+      "brand": "维达",
+      "name": "小卷纸 V4028",
+      "spec": {
+        "grams": 180,
+        "packs": 10
+      },
+      "stores": [],
+      "brandIcon": "vinda.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "生产许可证",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        }
+      ]
+    },
+    {
+      "id": "vinda-v2833-tissue",
+      "category": "TISSUE",
+      "brand": "维达",
+      "name": "软抽纸 V2833",
+      "spec": {
+        "packs": 8
+      },
+      "stores": [],
+      "brandIcon": "vinda.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "生产许可证",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        }
+      ]
+    },
+    {
+      "id": "vinda-v2002-tissue",
+      "category": "TISSUE",
+      "brand": "维达",
+      "name": "盒抽纸 V2002",
+      "spec": {
+        "packs": 5
+      },
+      "stores": [],
+      "brandIcon": "vinda.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "生产许可证",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        }
+      ]
+    },
+    {
+      "id": "hema-moist-toilet-40",
+      "category": "MOIST_TOILET_PAPER",
+      "brand": "盒马",
+      "name": "湿厕纸",
+      "spec": {
+        "pieces": 40
+      },
+      "stores": [
+        "盒马"
+      ],
+      "brandIcon": "hema.png",
+      "evidence": [
+        {
+          "type": "执行标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "卫生标准",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "消毒产品卫生许可证（或备案）",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核"
+        },
+        {
+          "type": "抽检·召回",
+          "status": "UNKNOWN",
+          "number": null,
+          "excerpt": null,
+          "sourceLink": null,
+          "checkedOn": null,
+          "notes": "买到后拍包装核；上海市市场监督管理局 2022-11-08 抽检公告列出该批，净含量所检项目符合相关标准"
+        }
+      ]
+    }
+  ]
+}
