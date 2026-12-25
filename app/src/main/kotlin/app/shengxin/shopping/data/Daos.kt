@@ -59,6 +59,9 @@ interface ProductDao {
     @Query("SELECT * FROM products WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<ProductEntity>
 
+    @Query("SELECT * FROM products WHERE familyId = :familyId AND deleted = 0")
+    suspend fun getActiveByFamily(familyId: String): List<ProductEntity>
+
     @Query("SELECT image FROM products WHERE image IS NOT NULL")
     suspend fun getAllImagePaths(): List<String>
 
@@ -127,6 +130,9 @@ interface EvidenceDao {
 
     @Query("SELECT * FROM evidence WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<EvidenceEntity>
+
+    @Query("SELECT * FROM evidence WHERE productId = :productId AND familyId = :familyId AND deleted = 0")
+    suspend fun getActiveByProductAndFamily(productId: String, familyId: String): List<EvidenceEntity>
 
     @Query("UPDATE evidence SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
     suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
@@ -279,5 +285,29 @@ interface LocalReminderDao {
     suspend fun deleteByItemId(itemId: String)
 
     @Query("DELETE FROM local_reminders")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface LocalProductMediaDao {
+    @Query("SELECT * FROM local_product_media")
+    fun observeAll(): Flow<List<LocalProductMediaEntity>>
+
+    @Query("SELECT * FROM local_product_media WHERE productId = :productId LIMIT 1")
+    suspend fun getByProductId(productId: String): LocalProductMediaEntity?
+
+    @Query("SELECT * FROM local_product_media")
+    suspend fun getAll(): List<LocalProductMediaEntity>
+
+    @Query("SELECT * FROM local_product_media WHERE pendingUpload = 1 AND photoPath IS NOT NULL")
+    suspend fun getPendingUploads(): List<LocalProductMediaEntity>
+
+    @Query("UPDATE local_product_media SET pendingUpload = 0 WHERE productId = :productId AND photoPath = :photoPath")
+    suspend fun markUploaded(productId: String, photoPath: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LocalProductMediaEntity)
+
+    @Query("DELETE FROM local_product_media")
     suspend fun deleteAll()
 }

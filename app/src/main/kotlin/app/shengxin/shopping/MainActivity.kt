@@ -8,14 +8,17 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,10 +26,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.shengxin.core.Item
+import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.LOCAL_NICKNAME
 import app.shengxin.shopping.reminder.ReminderContract
 import app.shengxin.shopping.reminder.ReminderPermissionHelper
@@ -36,7 +41,10 @@ import app.shengxin.shopping.share.ShareIntentParser
 import app.shengxin.shopping.ui.AppScreen
 import app.shengxin.shopping.ui.MainViewModel
 import app.shengxin.shopping.ui.QaFixtures
+import app.shengxin.shopping.ui.components.LocalBrandIconCache
 import app.shengxin.shopping.ui.components.PaperToast
+import app.shengxin.shopping.ui.screens.EvidenceCardsScreen
+import app.shengxin.shopping.ui.screens.EvidenceVerifyScreen
 import app.shengxin.shopping.ui.screens.FamilyInviteScreen
 import app.shengxin.shopping.ui.screens.ItemDetailScreen
 import app.shengxin.shopping.ui.screens.ItemFormScreen
@@ -62,16 +70,19 @@ class MainActivity : ComponentActivity() {
             dispatchIncomingIntent(intent)
         }
         setContent {
-            PaperTheme {
-                ShengxinRoot(
-                    viewModel = viewModel,
-                    onCopyText = ::copyToClipboard,
-                    onOpenLink = ::openExternalUrl,
-                    onShareInvite = ::shareInviteText,
-                    onOpenReminderSettings = ::openReminderSettings,
-                    onOpenXiaomiAutoStart = ::openXiaomiAutoStart,
-                    onOpenXiaomiBattery = ::openXiaomiBattery,
-                )
+            val brandIconCache = (applicationContext as ShengxinApp).brandIconCache
+            CompositionLocalProvider(LocalBrandIconCache provides brandIconCache) {
+                PaperTheme {
+                    ShengxinRoot(
+                        viewModel = viewModel,
+                        onCopyText = ::copyToClipboard,
+                        onOpenLink = ::openExternalUrl,
+                        onShareInvite = ::shareInviteText,
+                        onOpenReminderSettings = ::openReminderSettings,
+                        onOpenXiaomiAutoStart = ::openXiaomiAutoStart,
+                        onOpenXiaomiBattery = ::openXiaomiBattery,
+                    )
+                }
             }
         }
     }
@@ -140,7 +151,7 @@ class MainActivity : ComponentActivity() {
         viewModel.showToast(toast)
     }
 
-    private fun openExternalUrl(link: String) {
+    private fun openExternalUrl(link: String): Boolean {
         val opened = runCatching {
             val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -151,6 +162,7 @@ class MainActivity : ComponentActivity() {
         if (!opened) {
             viewModel.showToast("无法打开链接")
         }
+        return opened
     }
 
     private fun shareInviteText(familyName: String, code: String) {
@@ -169,14 +181,19 @@ class MainActivity : ComponentActivity() {
 private fun ShengxinRoot(
     viewModel: MainViewModel,
     onCopyText: (label: String, text: String, toast: String) -> Unit,
-    onOpenLink: (String) -> Unit,
+    onOpenLink: (String) -> Boolean,
     onShareInvite: (familyName: String, code: String) -> Unit,
     onOpenReminderSettings: (ReminderPermissionState) -> Unit,
     onOpenXiaomiAutoStart: () -> Unit,
     onOpenXiaomiBattery: () -> Unit,
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val summaries by viewModel.itemSummaries.collectAsStateWithLifecycle()
+    val addedCardIds by viewModel.addedEvidenceCardIds.collectAsStateWithLifecycle()
+    val seedPack by viewModel.evidenceSeedPack.collectAsStateWithLifecycle()
+    val isAddingCards by viewModel.isAddingEvidenceCards.collectAsStateWithLifecycle()
+    val verifyState by viewModel.evidenceVerifyState.collectAsStateWithLifecycle()
     val pendingSyncInfo by viewModel.pendingSyncInfo.collectAsStateWithLifecycle()
     val detail by viewModel.itemDetail.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
@@ -190,6 +207,49 @@ private fun ShengxinRoot(
     val showXiaomiGuide by viewModel.showXiaomiGuide.collectAsStateWithLifecycle()
 
     var showListServerDialog by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (success && uri != null) {
+            viewModel.handlePackagingImageUri(uri)
+        }
+    }
+
+    val pickGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.handlePackagingImageUri(uri)
+        }
+    }
+
+    fun launchCameraOrFallback() {
+        val launched = runCatching {
+            val (uri, _) = ImageStorage.createCameraCaptureTarget(context)
+            pendingCameraUri = uri
+            takePictureLauncher.launch(uri)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            pendingCameraUri = null
+            viewModel.showToast("相机不可用，请从相册选图")
+            runCatching { pickGalleryLauncher.launch("image/*") }
+        }
+    }
+
+    fun launchGalleryPicker() {
+        val launched = runCatching {
+            pickGalleryLauncher.launch("image/*")
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            viewModel.showToast("无法打开相册")
+        }
+    }
 
     BackHandler(enabled = uiState.screen !is AppScreen.ItemList && uiState.screen !is AppScreen.Login) {
         viewModel.handleBack()
@@ -243,9 +303,27 @@ private fun ShengxinRoot(
                         onRegenerateInvite = { viewModel.regenerateInvite(silentToast = false) },
                         onCopyCode = { code -> onCopyText("家庭邀请码", code, "已复制邀请码") },
                         onShareCode = onShareInvite,
-                        onProceedToList = { viewModel.handleBack() },
+                        onProceedToList = {
+                            if (screen.fromCreation) {
+                                viewModel.proceedAfterFamilyCreation()
+                            } else {
+                                viewModel.handleBack()
+                            }
+                        },
                     )
                 }
+            }
+
+            is AppScreen.EvidenceCards -> {
+                EvidenceCardsScreen(
+                    seedPack = seedPack,
+                    addedCardIds = addedCardIds,
+                    fromOnboarding = screen.fromOnboarding,
+                    isSubmitting = isAddingCards,
+                    onBack = { viewModel.handleBack() },
+                    onSkip = { viewModel.openList() },
+                    onAddSelected = viewModel::addSelectedEvidenceCards,
+                )
             }
 
             is AppScreen.ItemList -> {
@@ -259,6 +337,8 @@ private fun ShengxinRoot(
                     reminderPermissionState = reminderPermissions,
                     isXiaomiDevice = viewModel.isXiaomiPlatform,
                     onRetrySync = viewModel::triggerManualSync,
+                    onOpenEvidenceCards = { viewModel.openEvidenceCards(fromOnboarding = false) },
+                    onOpenNewProductVerify = viewModel::openNewProductVerify,
                     onOpenFamilyInvite = viewModel::openFamilyInvite,
                     onOpenServerConfig = {
                         viewModel.checkServerHealth(null)
@@ -338,13 +418,16 @@ private fun ShengxinRoot(
                         onOpenPurchaseLog = {
                             viewModel.openPurchaseLog(currentDetail.item.id, currentDetail.useAlternate)
                         },
+                        onOpenEvidenceVerify = {
+                            viewModel.openEvidenceVerify(currentDetail.item.id, currentDetail.useAlternate)
+                        },
                         onScheduleDebugReminder = if (BuildConfig.DEBUG) {
                             { viewModel.scheduleDebugReminder(currentDetail.item.id, minutes = 2) }
                         } else null,
                         onEditItem = { viewModel.openEditItem(currentDetail.item.id) },
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
-                        onOpenLink = onOpenLink,
+                        onOpenLink = { link -> onOpenLink(link) },
                         onSaveQuoteDraft = { fen, suspicious, spec, suspiciousSpecs, store, link, shotPath ->
                             viewModel.saveQuoteDraft(
                                 itemId = currentDetail.item.id,
@@ -372,6 +455,42 @@ private fun ShengxinRoot(
                         onDiscardDraft = {
                             viewModel.discardDraft(currentDetail.item.id, currentDetail.useAlternate)
                         },
+                    )
+                }
+            }
+
+            is AppScreen.EvidenceVerify -> {
+                val activeDetail = if (screen.itemId != null) {
+                    detail?.takeIf {
+                        it.item.id == screen.itemId && it.useAlternate == screen.useAlternate
+                    }
+                } else null
+                if (screen.itemId == null || activeDetail != null) {
+                    EvidenceVerifyScreen(
+                        detail = activeDetail,
+                        uiState = verifyState,
+                        isAuthenticatedFamily = session?.let { it.hasValidToken && it.family != null } == true,
+                        onBack = { viewModel.handleBack() },
+                        onDraftNameChange = viewModel::updateVerifyDraftName,
+                        onDraftCategoryChange = viewModel::updateVerifyDraftCategory,
+                        onTakePackagingPhoto = ::launchCameraOrFallback,
+                        onPickPackagingPhoto = ::launchGalleryPicker,
+                        onCheckOfficial = { entry, officialUrl, copyText ->
+                            if (!copyText.isNullOrBlank()) {
+                                val label = if (!entry.number.isNullOrBlank()) entry.type else "商品名"
+                                val toast = if (!entry.number.isNullOrBlank()) "已复制编号，正在打开官方页" else "已复制商品名，正在打开官方页"
+                                onCopyText(label, copyText, toast)
+                            }
+                            if (onOpenLink(officialUrl)) {
+                                viewModel.recordOfficialPageOpened(entry.type, officialUrl)
+                            }
+                        },
+                        onOpenSourceLink = { url -> onOpenLink(url) },
+                        onMarkVerified = viewModel::markEvidenceVerified,
+                        onMarkMismatch = viewModel::markEvidenceMismatch,
+                        onEditNumber = viewModel::updateEvidenceNumber,
+                        onTriggerAiLookup = viewModel::triggerAiEvidenceLookup,
+                        onSaveNewProduct = viewModel::saveNewProductFromVerify,
                     )
                 }
             }
@@ -427,7 +546,7 @@ private fun ShengxinRoot(
                             onEditItem = {},
                             onDeleteItem = {},
                             onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
-                            onOpenLink = onOpenLink,
+                            onOpenLink = { link -> onOpenLink(link) },
                             onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
                             onConfirmDraft = { _, _, _, _, _ -> },
                             onDiscardDraft = {},
@@ -444,7 +563,7 @@ private fun ShengxinRoot(
                             onEditItem = {},
                             onDeleteItem = {},
                             onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
-                            onOpenLink = onOpenLink,
+                            onOpenLink = { link -> onOpenLink(link) },
                             onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
                             onConfirmDraft = { _, _, _, _, _ -> },
                             onDiscardDraft = {},

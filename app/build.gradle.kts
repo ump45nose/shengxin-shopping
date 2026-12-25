@@ -29,6 +29,37 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(layout.buildDirectory.dir("generated/evidenceSeedAssets"))
+        }
+    }
+}
+
+val generatedEvidenceSeedAssetsDir = layout.buildDirectory.dir("generated/evidenceSeedAssets")
+val repoEvidenceSeedFile = rootProject.layout.projectDirectory.file("seed/evidence-cards.json").asFile
+
+val generateEvidenceSeedAsset = tasks.register("generateEvidenceSeedAsset") {
+    val seedExists = repoEvidenceSeedFile.exists()
+    inputs.property("seedExists", seedExists)
+    if (seedExists) {
+        inputs.file(repoEvidenceSeedFile)
+    }
+    outputs.dir(generatedEvidenceSeedAssetsDir)
+    doLast {
+        val outDir = generatedEvidenceSeedAssetsDir.get().asFile
+        outDir.mkdirs()
+        val target = outDir.resolve("evidence-cards.json")
+        if (repoEvidenceSeedFile.exists()) {
+            repoEvidenceSeedFile.copyTo(target, overwrite = true)
+        } else {
+            target.writeText("""{"version":1,"checkedBy":"省心购物整理","cards":[]}""", Charsets.UTF_8)
+        }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(generateEvidenceSeedAsset)
 }
 
 dependencies {

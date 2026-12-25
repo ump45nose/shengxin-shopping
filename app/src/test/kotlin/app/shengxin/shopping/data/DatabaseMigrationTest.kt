@@ -114,6 +114,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
             )
             .allowMainThreadQueries()
             .build()
@@ -235,6 +236,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
             )
             .allowMainThreadQueries()
             .build()
@@ -346,6 +348,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
             )
             .allowMainThreadQueries()
             .build()
@@ -453,6 +456,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_3_4,
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
             )
             .allowMainThreadQueries()
             .build()
@@ -486,6 +490,92 @@ class DatabaseMigrationTest {
             migratedDb.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    @Test
+    fun migratesV6ToV7PreservingRemindersAndMovingLegacyProductImageToLocalMediaTable() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "shengxin_migration_v6_v7_${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val nowMs = 1766640000000L
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            createV6Schema(rawDb)
+            rawDb.execSQL(
+                """
+                INSERT INTO `products` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `brand`, `name`, `barcode`, `image`, `evidenceCardId`, `brandIcon`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('prod-legacy-img', 'fam-6', $nowMs, 1, '我', 0, '维达', '维达抽纸', NULL, '/data/user/0/app/files/thumbs/old.jpg', NULL, NULL, 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                    ('prod-no-img',     'fam-6', $nowMs, 2, '我', 0, '得宝', '得宝抽纸', NULL, NULL, 'tempo-soft', 'tempo.png', 4, 100, 18, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `items` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `name`, `category`, `purchaseUnit`, `basis`,
+                    `preferredProductId`, `alternateProductId`, `manualGood`, `manualUsual`, `manualRestock`
+                ) VALUES
+                    ('item-v6', 'fam-6', $nowMs, 3, '我', 0, '维达抽纸', 'TISSUE', '提', 'PER_100_PULLS', 'prod-legacy-img', NULL, '1.50', NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `local_reminders` (
+                    `itemId`, `familyId`, `itemName`, `restockDate`, `triggerAtMs`,
+                    `snoozedUntilMs`, `snoozedForRestockDate`, `debugOverrideAtMs`, `firedAtMs`, `updatedAtMs`
+                ) VALUES
+                    ('item-v6', 'fam-6', '维达抽纸', '2027-01-10', ${nowMs + 86_400_000L}, NULL, NULL, NULL, NULL, $nowMs)
+                """.trimIndent()
+            )
+            rawDb.version = 6
+        } finally {
+            rawDb.close()
+        }
+
+        val migratedDb = Room.databaseBuilder(context, ShengxinDatabase::class.java, dbName)
+            .addMigrations(
+                ShengxinDatabase.MIGRATION_1_2,
+                ShengxinDatabase.MIGRATION_2_3,
+                ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val repo = ShengxinRepository(migratedDb) { "fam-6" to "我" }
+            // 旧版 products.image 的本机绝对路径已迁入 local_product_media 并标记 pendingUpload=true
+            assertEquals("media:prod-legacy-img", migratedDb.productDao().getById("prod-legacy-img")?.image)
+            val migratedMedia = migratedDb.localProductMediaDao().getByProductId("prod-legacy-img")
+            assertNotNull(migratedMedia)
+            assertEquals("/data/user/0/app/files/thumbs/old.jpg", migratedMedia.photoPath)
+            assertTrue(migratedMedia.pendingUpload)
+            assertNull(migratedDb.localProductMediaDao().getByProductId("prod-no-img"))
+
+            // Repository 对外展示仍返回可读的本机图片路径，提醒表数据无损保留
+            val summary = repo.observeItemSummaries().first().single()
+            assertEquals("/data/user/0/app/files/thumbs/old.jpg", summary.preferredProduct?.image)
+            assertEquals("2027-01-10", migratedDb.localReminderDao().getByItemId("item-v6")?.restockDate)
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    private fun createV6Schema(db: SQLiteDatabase) {
+        createV5Schema(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS `local_reminders` (`itemId` TEXT NOT NULL, `familyId` TEXT NOT NULL, `itemName` TEXT NOT NULL, `restockDate` TEXT NOT NULL, `triggerAtMs` INTEGER NOT NULL, `snoozedUntilMs` INTEGER, `snoozedForRestockDate` TEXT, `debugOverrideAtMs` INTEGER, `firedAtMs` INTEGER, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`itemId`))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_reminders_familyId` ON `local_reminders` (`familyId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_reminders_triggerAtMs` ON `local_reminders` (`triggerAtMs`)")
     }
 
     private fun createV5Schema(db: SQLiteDatabase) {

@@ -180,6 +180,7 @@ class SyncEngineTest {
                 status = EvidenceStatus.VERIFIED,
                 source = EvidenceSource.PACKAGING,
                 number = "GB/T 20808",
+                officialOpenedAt = Instant.now(),
             )
         )
         val pur = dev.repo.savePurchase(

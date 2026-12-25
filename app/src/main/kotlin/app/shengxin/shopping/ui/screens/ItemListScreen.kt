@@ -75,12 +75,15 @@ fun ItemListScreen(
     reminderPermissionState: ReminderPermissionState = ReminderPermissionState(),
     isXiaomiDevice: Boolean = false,
     onRetrySync: () -> Unit = {},
+    onOpenEvidenceCards: () -> Unit = {},
+    onOpenNewProductVerify: () -> Unit = {},
     onOpenFamilyInvite: () -> Unit = {},
     onOpenServerConfig: () -> Unit = {},
     onOpenReminderSettings: () -> Unit = {},
     onOpenXiaomiGuide: () -> Unit = {},
     onLogout: () -> Unit = {},
 ) {
+    var addMenuExpanded by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     val showOfflineBanner = isAuthenticatedFamily && syncStatus?.showOfflineBanner == true
     val showReminderUnavailableBanner = !reminderPermissionState.isAvailable
@@ -125,11 +128,70 @@ fun ItemListScreen(
                     onClick = onRetrySync,
                 )
             }
-            PaperIconButton(
-                icon = PcIconName.PLUS,
-                contentDescription = "新建清单项",
-                onClick = onAddItem,
-            )
+            Box {
+                PaperIconButton(
+                    icon = PcIconName.PLUS,
+                    contentDescription = "添加商品",
+                    onClick = { addMenuExpanded = true },
+                )
+                DropdownMenu(
+                    expanded = addMenuExpanded,
+                    onDismissRequest = { addMenuExpanded = false },
+                    modifier = Modifier.background(PaperTokens.Popover),
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "从证据卡添加",
+                                fontFamily = PaperTokens.UiFont,
+                                fontSize = 14.sp,
+                                color = PaperTokens.Foreground,
+                            )
+                        },
+                        leadingIcon = {
+                            PcIcon(name = PcIconName.STACK, size = 16.dp, tint = PaperTokens.Foreground)
+                        },
+                        onClick = {
+                            addMenuExpanded = false
+                            onOpenEvidenceCards()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "拍包装新建",
+                                fontFamily = PaperTokens.UiFont,
+                                fontSize = 14.sp,
+                                color = PaperTokens.Foreground,
+                            )
+                        },
+                        leadingIcon = {
+                            PcIcon(name = PcIconName.IMAGE, size = 16.dp, tint = PaperTokens.Foreground)
+                        },
+                        onClick = {
+                            addMenuExpanded = false
+                            onOpenNewProductVerify()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "手动新建清单项",
+                                fontFamily = PaperTokens.UiFont,
+                                fontSize = 14.sp,
+                                color = PaperTokens.Foreground,
+                            )
+                        },
+                        leadingIcon = {
+                            PcIcon(name = PcIconName.PLUS, size = 16.dp, tint = PaperTokens.Foreground)
+                        },
+                        onClick = {
+                            addMenuExpanded = false
+                            onAddItem()
+                        },
+                    )
+                }
+            }
             if (isAuthenticatedFamily) {
                 Box {
                     PaperIconButton(
@@ -142,6 +204,23 @@ fun ItemListScreen(
                         onDismissRequest = { menuExpanded = false },
                         modifier = Modifier.background(PaperTokens.Popover),
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "预置证据卡",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.STACK, size = 16.dp, tint = PaperTokens.Foreground)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenEvidenceCards()
+                            },
+                        )
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -261,7 +340,8 @@ fun ItemListScreen(
 
         if (summaries.isEmpty()) {
             EmptyListBody(
-                onAddItem = onAddItem,
+                onOpenEvidenceCards = onOpenEvidenceCards,
+                onOpenNewProductVerify = onOpenNewProductVerify,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -404,7 +484,8 @@ private fun OfflineSyncBanner(
 
 @Composable
 private fun EmptyListBody(
-    onAddItem: () -> Unit,
+    onOpenEvidenceCards: () -> Unit,
+    onOpenNewProductVerify: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -413,7 +494,7 @@ private fun EmptyListBody(
         verticalArrangement = Arrangement.Center,
     ) {
         PcIcon(
-            name = PcIconName.STACK,
+            name = PcIconName.COPY,
             size = 44.dp,
             tint = PaperTokens.Foreground,
             showBlob = true,
@@ -428,18 +509,37 @@ private fun EmptyListBody(
         )
         Spacer(Modifier.height(20.dp))
         PaperButton(
-            onClick = onAddItem,
+            onClick = onOpenEvidenceCards,
             primary = true,
             height = 48.dp,
             horizontalPadding = 24.dp,
         ) {
-            PcIcon(name = PcIconName.PLUS, size = 16.dp, tint = PaperTokens.PrimaryForeground)
+            PcIcon(name = PcIconName.STACK, size = 16.dp, tint = PaperTokens.PrimaryForeground)
             Text(
-                text = "新建清单项",
+                text = "从证据卡添加",
                 fontFamily = PaperTokens.UiFont,
                 fontWeight = FontWeight.Medium,
                 fontSize = 15.sp,
                 color = PaperTokens.PrimaryForeground,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .height(42.dp)
+                .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                .clickable(role = Role.Button, onClick = onOpenNewProductVerify)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            PcIcon(name = PcIconName.IMAGE, size = 16.dp, tint = PaperTokens.Foreground)
+            Text(
+                text = "拍包装新建",
+                fontFamily = PaperTokens.UiFont,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                color = PaperTokens.Foreground,
             )
         }
     }
@@ -467,6 +567,7 @@ fun ItemSummaryRow(
         ) {
             ProductThumbnail(
                 imagePath = summary.preferredProduct?.image,
+                brandIcon = summary.preferredProduct?.brandIcon,
                 category = summary.item.category,
                 size = 44.dp,
                 cornerRadius = PaperTokens.RadiusMd,

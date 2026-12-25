@@ -19,8 +19,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncOutboxEntity::class,
         SyncMetadataEntity::class,
         LocalReminderEntity::class,
+        LocalProductMediaEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class ShengxinDatabase : RoomDatabase() {
@@ -34,6 +35,7 @@ abstract class ShengxinDatabase : RoomDatabase() {
     abstract fun syncOutboxDao(): SyncOutboxDao
     abstract fun syncMetadataDao(): SyncMetadataDao
     abstract fun localReminderDao(): LocalReminderDao
+    abstract fun localProductMediaDao(): LocalProductMediaDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -224,10 +226,49 @@ abstract class ShengxinDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_product_media` (
+                        `productId` TEXT NOT NULL,
+                        `photoPath` TEXT,
+                        `pendingUpload` INTEGER NOT NULL,
+                        `remoteVersion` INTEGER,
+                        `packagingPaths` TEXT NOT NULL,
+                        PRIMARY KEY(`productId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `local_product_media` (`productId`, `photoPath`, `pendingUpload`, `remoteVersion`, `packagingPaths`)
+                    SELECT `id`, `image`, 1, `clientModifiedAt`, ''
+                    FROM `products`
+                    WHERE `image` IS NOT NULL AND `image` != '' AND `image` NOT LIKE 'media:%'
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE `products`
+                    SET `image` = 'media:' || `id`
+                    WHERE `image` IS NOT NULL AND `image` != '' AND `image` NOT LIKE 'media:%'
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun open(context: Context): ShengxinDatabase = Room.databaseBuilder(
             context.applicationContext,
             ShengxinDatabase::class.java,
             "shengxin_local.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+        ).addMigrations(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+        ).build()
     }
 }

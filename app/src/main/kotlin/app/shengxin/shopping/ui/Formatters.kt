@@ -2,13 +2,17 @@ package app.shengxin.shopping.ui
 
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
+import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.Verdict
+import app.shengxin.shopping.sync.ApiException
+import app.shengxin.shopping.sync.NetworkException
 import app.shengxin.shopping.ui.theme.PcIconName
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.net.URI
 import java.text.DecimalFormat
 import java.time.Instant
 import java.time.LocalDate
@@ -249,4 +253,59 @@ fun SpecField.label(): String = when (this) {
     SpecField.GRAMS -> "克数"
     SpecField.MILLILITERS -> "毫升"
     SpecField.PIECES -> "片数"
+}
+
+fun EvidenceSource.label(): String = when (this) {
+    EvidenceSource.PACKAGING -> "包装"
+    EvidenceSource.AI -> "AI"
+    EvidenceSource.PRESET -> "预置"
+}
+
+fun formatCardSpecSummary(spec: Spec, category: Category): String {
+    val packCount = spec.packsPerUnit ?: spec.packs
+    val packUnit = when (category) {
+        Category.TOILET_PAPER -> "卷"
+        Category.LAUNDRY, Category.DISH_SOAP -> "瓶"
+        Category.TOOTHPASTE -> "支"
+        else -> "包"
+    }
+    val contentPart = when {
+        spec.pulls != null -> "${spec.pulls} 抽"
+        spec.pieces != null -> "${spec.pieces} 片"
+        spec.grams != null -> "${spec.grams} 克"
+        spec.milliliters != null -> "${spec.milliliters} 毫升"
+        else -> null
+    }
+    val packExpr = when {
+        contentPart != null && packCount != null -> "$contentPart × $packCount $packUnit"
+        contentPart != null -> contentPart
+        packCount != null -> "$packCount $packUnit"
+        else -> null
+    }
+    val parts = buildList {
+        spec.layers?.let { add("$it 层") }
+        packExpr?.let(::add)
+    }
+    return parts.joinToString(" · ").ifEmpty { category.label() }
+}
+
+fun extractUrlHost(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    val host = runCatching { URI.create(url.trim()).host }.getOrNull()?.lowercase()?.trimEnd('.')
+        ?.takeIf { it.isNotBlank() } ?: return null
+    return host.removePrefix("www.")
+}
+
+fun formatEvidenceLookupError(error: Throwable): String = when (error) {
+    is ApiException -> when (error.errorCode) {
+        "ai_not_configured" -> "AI 补查暂未配置"
+        "ai_quota" -> "今日 AI 补查额度已用完（剩余 0 次）"
+        "ai_timeout" -> "AI 补查超时，请重试"
+        "ai_failed" -> "AI 补查失败，请稍后重试"
+        "not_in_family" -> "请先创建或加入家庭后再使用 AI 补查"
+        "unauthorized" -> "登录已失效，请重新登录"
+        else -> error.message.ifBlank { "AI 补查失败" }
+    }
+    is NetworkException -> "AI 补查失败 · ${error.message}"
+    else -> error.message?.takeIf { it.isNotBlank() } ?: "AI 补查失败，请重试"
 }

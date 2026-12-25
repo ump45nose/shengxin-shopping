@@ -50,7 +50,20 @@ class ApiException(
     override val message: String,
     val retryAfterSeconds: Long? = null,
     val remainingAttempts: Int? = null,
+    val remainingToday: Int? = null,
 ) : Exception(message)
+
+data class EvidenceLookupItemDto(
+    val type: String,
+    val number: String?,
+    val excerpt: String?,
+    val sourceLink: String?,
+)
+
+data class EvidenceLookupResponseDto(
+    val items: List<EvidenceLookupItemDto>,
+    val remainingToday: Int,
+)
 
 class NetworkException(
     override val message: String,
@@ -81,7 +94,14 @@ class ShengxinApiClient(
 ) {
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val jpegMediaType = "image/jpeg".toMediaType()
     private val emptyBody = ByteArray(0).toRequestBody(null)
+    private val lookupHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(70, TimeUnit.SECONDS)
+            .callTimeout(75, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun healthz(baseUrl: String): HealthzResponse = withContext(Dispatchers.IO) {
         val obj = executeJson(
@@ -281,6 +301,93 @@ class ShengxinApiClient(
         )
     }
 
+    suspend fun evidenceLookup(
+        baseUrl: String,
+        token: String,
+        brand: String,
+        name: String,
+        spec: app.shengxin.shopping.data.SpecEmbedded,
+        category: app.shengxin.core.Category,
+        missingTypes: List<String>,
+    ): EvidenceLookupResponseDto = withContext(Dispatchers.IO) {
+        val typesArray = JsonArray().apply {
+            missingTypes.forEach { add(it) }
+        }
+        val payload = JsonObject().apply {
+            addProperty("brand", brand.trim().take(100))
+            addProperty("name", name.trim().take(200))
+            add("spec", SyncCodec.encodeSpec(spec))
+            addProperty("category", category.name)
+            add("missingTypes", typesArray)
+        }
+        val obj = executeJson(
+            request = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/v1/evidence/lookup")
+                .header("Authorization", "Bearer $token")
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build(),
+            client = lookupHttpClient,
+        )
+        val arr = obj.getAsJsonArray("items") ?: JsonArray()
+        val items = arr.mapNotNull { el ->
+            if (!el.isJsonObject) return@mapNotNull null
+            val itemObj = el.asJsonObject
+            val type = itemObj.get("type")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            EvidenceLookupItemDto(
+                type = type,
+                number = itemObj.get("number")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() },
+                excerpt = itemObj.get("excerpt")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() },
+                sourceLink = itemObj.get("sourceLink")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+        val remaining = obj.get("remainingToday")?.takeIf { !it.isJsonNull }?.asInt ?: 0
+        EvidenceLookupResponseDto(items = items, remainingToday = remaining)
+    }
+
+    suspend fun downloadBrandIcon(
+        baseUrl: String,
+        token: String,
+        fileName: String,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        executeBytesOrNull(
+            Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/v1/icons/$fileName")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        )
+    }
+
+    suspend fun uploadProductMedia(
+        baseUrl: String,
+        token: String,
+        productId: String,
+        jpegBytes: ByteArray,
+    ): Unit = withContext(Dispatchers.IO) {
+        executeNoContent(
+            Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/v1/media/$productId")
+                .header("Authorization", "Bearer $token")
+                .put(jpegBytes.toRequestBody(jpegMediaType))
+                .build()
+        )
+    }
+
+    suspend fun downloadProductMedia(
+        baseUrl: String,
+        token: String,
+        productId: String,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        executeBytesOrNull(
+            Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/v1/media/$productId")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        )
+    }
+
     fun openSyncWebSocket(
         baseUrl: String,
         token: String,
@@ -293,9 +400,9 @@ class ShengxinApiClient(
         return httpClient.newWebSocket(request, listener)
     }
 
-    private suspend fun executeJson(request: Request): JsonObject {
+    private suspend fun executeJson(request: Request, client: OkHttpClient = httpClient): JsonObject {
         val response = try {
-            httpClient.newCall(request).awaitResponse()
+            client.newCall(request).awaitResponse()
         } catch (e: IOException) {
             throw NetworkException(friendlyNetworkError(e), e)
         }
@@ -310,6 +417,22 @@ class ShengxinApiClient(
             } catch (e: Exception) {
                 throw NetworkException("服务器返回格式异常", e)
             }
+        }
+    }
+
+    private suspend fun executeBytesOrNull(request: Request): ByteArray? {
+        val response = try {
+            httpClient.newCall(request).awaitResponse()
+        } catch (e: IOException) {
+            throw NetworkException(friendlyNetworkError(e), e)
+        }
+        response.use { res ->
+            if (res.code == 404) return null
+            if (!res.isSuccessful) {
+                val raw = res.body?.string().orEmpty()
+                throw parseApiError(res.code, raw)
+            }
+            return res.body?.bytes()?.takeIf { it.isNotEmpty() }
         }
     }
 
@@ -355,6 +478,7 @@ class ShengxinApiClient(
         val errorCode = obj?.get("error")?.takeIf { !it.isJsonNull }?.asString ?: "http_$code"
         val retryAfter = obj?.get("retryAfterSeconds")?.takeIf { !it.isJsonNull }?.asLong
         val remaining = obj?.get("remainingAttempts")?.takeIf { !it.isJsonNull }?.asInt
+        val remainingToday = obj?.get("remainingToday")?.takeIf { !it.isJsonNull }?.asInt
         val serverMsg = obj?.get("message")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
         val message = when {
             errorCode == "locked" && retryAfter != null -> {
@@ -378,6 +502,7 @@ class ShengxinApiClient(
             message = message,
             retryAfterSeconds = retryAfter,
             remainingAttempts = remaining,
+            remainingToday = remainingToday,
         )
     }
 

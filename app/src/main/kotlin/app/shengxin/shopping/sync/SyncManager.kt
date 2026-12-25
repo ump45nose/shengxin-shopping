@@ -1,7 +1,10 @@
 package app.shengxin.shopping.sync
 
+import app.shengxin.core.Category
+import app.shengxin.core.Spec
 import app.shengxin.shopping.data.LOCAL_FAMILY_ID
 import app.shengxin.shopping.data.ShengxinRepository
+import app.shengxin.shopping.data.SpecEmbedded
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +56,7 @@ class SyncManager(
     private val wsMaxReconnectDelayMs: Long = 60_000L,
     private val pullPageLimit: Int = 200,
     private val onCancelAllReminders: (suspend () -> Unit)? = null,
+    private val productMediaIo: ProductMediaIo? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val _status = MutableStateFlow(initialStatusFor(sessionStore, networkMonitor))
@@ -349,6 +353,36 @@ class SyncManager(
         return invite
     }
 
+    suspend fun lookupEvidence(
+        brand: String,
+        name: String,
+        spec: Spec,
+        category: Category,
+        missingTypes: List<String>,
+    ): EvidenceLookupResponseDto {
+        val current = sessionStore.session.value?.takeIf { it.hasValidToken }
+            ?: throw ApiException(401, "unauthorized", "请先登录")
+        if (current.family == null) {
+            throw ApiException(403, "not_in_family", "请先创建或加入家庭")
+        }
+        return try {
+            apiClient.evidenceLookup(
+                baseUrl = sessionStore.serverUrl.value,
+                token = current.token,
+                brand = brand,
+                name = name,
+                spec = SpecEmbedded.from(spec),
+                category = category,
+                missingTypes = missingTypes,
+            )
+        } catch (e: ApiException) {
+            if (e.httpCode == 401) {
+                handleUnauthorized(expectedEpoch = current.sessionEpoch, expectedToken = current.token)
+            }
+            throw e
+        }
+    }
+
     suspend fun logout(clearLocalData: Boolean) = authMutex.withLock {
         val current = sessionStore.session.value
         val baseUrl = sessionStore.serverUrl.value
@@ -404,6 +438,7 @@ class SyncManager(
                             return@withLock false
                         }
                     }
+                    syncProductMediaLocked(baseUrl, initialSession.token, epoch)
                     if (!isEpochCurrent(epoch)) return@withLock false
                     pushFailureCount = 0
                     pushRetryJob?.cancel()
@@ -473,6 +508,8 @@ class SyncManager(
                     if (!applied || !isEpochCurrent(epoch)) {
                         return@withLock false
                     }
+                    syncProductMediaLocked(baseUrl, initialSession.token, epoch)
+                    if (!isEpochCurrent(epoch)) return@withLock false
                     _status.update {
                         it.copy(
                             isOnline = true,
@@ -556,6 +593,57 @@ class SyncManager(
             if (page.nextSince <= since && page.changes.isEmpty()) break
         }
         return true
+    }
+
+    private suspend fun syncProductMediaLocked(
+        baseUrl: String,
+        token: String,
+        expectedEpoch: String,
+    ) {
+        val io = productMediaIo ?: return
+        // 1. 上传本机有主图且尚未上传的商品图
+        val pendingUploads = repository.getPendingProductMediaUploads()
+        for (entry in pendingUploads) {
+            if (!isEpochCurrent(expectedEpoch)) return
+            val path = entry.photoPath ?: continue
+            val bytes = runCatching { io.encodeForUpload(path) }.getOrNull() ?: continue
+            try {
+                apiClient.uploadProductMedia(baseUrl, token, entry.productId, bytes)
+                if (isEpochCurrent(expectedEpoch)) {
+                    repository.markProductMediaUploaded(entry.productId, path)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                if (e.httpCode == 401) throw e
+                // 400/413 不重复重试；其他错误留待下次同步继续传
+                if (e.httpCode == 400 || e.httpCode == 413) {
+                    repository.markProductMediaUploaded(entry.productId, path)
+                }
+            } catch (_: Exception) {
+                // 网络瞬断不影响主数据同步，留待下次联网重试
+            }
+        }
+
+        // 2. 拉取家庭其他设备上传、本机尚未缓存的商品主图
+        val needDownloads = repository.getProductsNeedingMediaDownload(io::fileExists)
+        for (prod in needDownloads) {
+            if (!isEpochCurrent(expectedEpoch)) return
+            try {
+                val bytes = apiClient.downloadProductMedia(baseUrl, token, prod.id) ?: continue
+                if (!isEpochCurrent(expectedEpoch)) return
+                val savedPath = io.saveDownloaded(prod.id, bytes) ?: continue
+                if (isEpochCurrent(expectedEpoch)) {
+                    repository.saveDownloadedProductMedia(prod.id, savedPath, prod.clientModifiedAt)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                if (e.httpCode == 401) throw e
+            } catch (_: Exception) {
+                // 网络错误下次同步再拉
+            }
+        }
     }
 
     private suspend fun <T> runCancellableSync(block: suspend () -> T): T? {

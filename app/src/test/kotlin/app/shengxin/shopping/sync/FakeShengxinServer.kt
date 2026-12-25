@@ -64,14 +64,29 @@ class FakeShengxinServer {
     private val families = linkedMapOf<String, FamilyRow>()
     private val invites = linkedMapOf<String, InviteRow>()
     private val wsClients = CopyOnWriteArrayList<Pair<String, WebSocket>>() // familyId to ws
+    private val icons = linkedMapOf<String, ByteArray>()
+    private val productMedia = linkedMapOf<Pair<String, String>, ByteArray>() // (familyId, productId) -> jpeg
 
     @Volatile var nowMs: Long = 1_800_000_000_000L
     @Volatile var offlineErrorCode: Int? = null
+    @Volatile var lookupHandler: ((JsonObject) -> MockResponse)? = null
     val failNextPushResponses = AtomicInteger(0)
     val failPushAfterApplyCount = AtomicInteger(0)
     val pushRequestCount = AtomicInteger(0)
     val pullRequestCount = AtomicInteger(0)
     val wsConnectCount = AtomicInteger(0)
+    val iconRequestCount = AtomicInteger(0)
+    val mediaPutCount = AtomicInteger(0)
+    val mediaGetCount = AtomicInteger(0)
+    val lookupRequestCount = AtomicInteger(0)
+
+    fun putBrandIcon(fileName: String, bytes: ByteArray) = synchronized(lock) {
+        icons[fileName] = bytes
+    }
+
+    fun getStoredMedia(familyId: String, productId: String): ByteArray? = synchronized(lock) {
+        productMedia[familyId to productId]
+    }
 
     private val validTables = setOf("items", "products", "quotes", "evidence", "purchases")
     private val inviteAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -149,10 +164,90 @@ class FakeShengxinServer {
                 handlePreviewInvite(code)
             }
             request.method == "POST" && path == "/api/v1/families/join" -> handleJoinFamily(user, request.body.readUtf8())
+            request.method == "POST" && path == "/api/v1/evidence/lookup" -> handleEvidenceLookup(user, request.body.readUtf8())
+            request.method == "GET" && path.startsWith("/api/v1/icons/") -> handleGetIcon(user, path.removePrefix("/api/v1/icons/"))
+            request.method == "PUT" && path.startsWith("/api/v1/media/") -> handlePutMedia(user, path.removePrefix("/api/v1/media/"), request)
+            request.method == "GET" && path.startsWith("/api/v1/media/") -> handleGetMedia(user, path.removePrefix("/api/v1/media/"))
             request.method == "POST" && path == "/api/v1/sync/push" -> handlePush(user, request.body.readUtf8())
             request.method == "GET" && path == "/api/v1/sync/pull" -> handlePull(user, query)
             else -> jsonError(404, "not_found", "接口不存在")
         }
+    }
+
+    private fun handleEvidenceLookup(user: AccountRow, body: String): MockResponse {
+        lookupRequestCount.incrementAndGet()
+        synchronized(lock) {
+            if (usersById[user.id]?.familyId == null) {
+                return jsonError(403, "not_in_family", "请先加入家庭")
+            }
+        }
+        val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+            ?: return jsonError(400, "invalid_input", "参数错误")
+        lookupHandler?.let { return it(obj) }
+        val missing = obj.getAsJsonArray("missingTypes") ?: JsonArray()
+        val items = JsonArray()
+        for (el in missing) {
+            items.add(JsonObject().apply {
+                addProperty("type", el.asString)
+                add("number", JsonNull.INSTANCE)
+                add("excerpt", JsonNull.INSTANCE)
+                add("sourceLink", JsonNull.INSTANCE)
+            })
+        }
+        return jsonOk(JsonObject().apply {
+            add("items", items)
+            addProperty("remainingToday", 19)
+        })
+    }
+
+    private fun handleGetIcon(user: AccountRow, fileName: String): MockResponse {
+        iconRequestCount.incrementAndGet()
+        synchronized(lock) {
+            if (usersById[user.id]?.familyId == null) {
+                return jsonError(403, "not_in_family", "请先加入家庭")
+            }
+            if (!fileName.matches(Regex("^[a-z0-9-]+\\.png$"))) {
+                return jsonError(400, "invalid_input", "非法文件名")
+            }
+            val bytes = icons[fileName] ?: return jsonError(404, "not_found", "图标不存在")
+            return MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "image/png")
+                .setBody(okio.Buffer().write(bytes))
+        }
+    }
+
+    private fun handlePutMedia(user: AccountRow, productId: String, request: RecordedRequest): MockResponse {
+        mediaPutCount.incrementAndGet()
+        val famId = synchronized(lock) { usersById[user.id]?.familyId }
+            ?: return jsonError(403, "not_in_family", "请先加入家庭")
+        if (!productId.matches(Regex("^[a-zA-Z0-9_-]{1,160}$"))) {
+            return jsonError(400, "invalid_input", "非法商品 ID")
+        }
+        val contentType = request.getHeader("Content-Type").orEmpty()
+        if (!contentType.startsWith("image/jpeg", ignoreCase = true)) {
+            return jsonError(400, "invalid_input", "仅支持 JPEG")
+        }
+        val bytes = request.body.readByteArray()
+        if (bytes.size > 1024 * 1024) {
+            return jsonError(413, "too_large", "图片不能超过 1 MB")
+        }
+        synchronized(lock) {
+            productMedia[famId to productId] = bytes
+        }
+        return MockResponse().setResponseCode(204)
+    }
+
+    private fun handleGetMedia(user: AccountRow, productId: String): MockResponse {
+        mediaGetCount.incrementAndGet()
+        val famId = synchronized(lock) { usersById[user.id]?.familyId }
+            ?: return jsonError(403, "not_in_family", "请先加入家庭")
+        val bytes = synchronized(lock) { productMedia[famId to productId] }
+            ?: return jsonError(404, "not_found", "图片不存在")
+        return MockResponse()
+            .setResponseCode(200)
+            .addHeader("Content-Type", "image/jpeg")
+            .setBody(okio.Buffer().write(bytes))
     }
 
     private fun handleRegister(body: String): MockResponse {

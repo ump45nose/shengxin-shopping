@@ -423,6 +423,8 @@ fun PurchaseLogScreen(
                         ProductThumbnail(
                             imagePath = (if (useAlternate) detail.alternateProduct?.image else detail.preferredProduct?.image)
                                 ?: detail.preferredProduct?.image,
+                            brandIcon = (if (useAlternate) detail.alternateProduct?.brandIcon else detail.preferredProduct?.brandIcon)
+                                ?: detail.preferredProduct?.brandIcon,
                             category = item.category,
                             size = 54.dp,
                             cornerRadius = PaperTokens.RadiusLg,

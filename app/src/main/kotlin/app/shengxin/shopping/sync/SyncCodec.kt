@@ -10,6 +10,8 @@ import app.shengxin.shopping.data.ProductEntity
 import app.shengxin.shopping.data.PurchaseEntity
 import app.shengxin.shopping.data.QuoteEntity
 import app.shengxin.shopping.data.SpecEmbedded
+import app.shengxin.shopping.data.isProductMediaRef
+import app.shengxin.shopping.data.productMediaRef
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -100,7 +102,10 @@ object SyncCodec {
         addProperty("name", entity.name)
         add("spec", encodeSpec(entity.spec))
         entity.barcode?.let { addProperty("barcode", it) }
-        entity.image?.let { addProperty("image", it) }
+        // 绝不同步本机绝对路径，统一写成逻辑媒体引用 media:<productId>
+        entity.image?.takeIf { it.isNotBlank() }?.let {
+            addProperty("image", productMediaRef(entity.id))
+        }
         entity.evidenceCardId?.let { addProperty("evidenceCardId", it) }
         entity.brandIcon?.let { addProperty("brandIcon", it) }
     }.let(gson::toJson)
@@ -174,6 +179,13 @@ object SyncCodec {
     fun decodeProduct(change: SyncChangeDto, familyId: String, existing: ProductEntity? = null): ProductEntity {
         val d = change.data
         val specObj = d.optObject("spec")
+        val rawImage = d.optString("image")?.takeIf { it.isNotBlank() }
+        val normalizedImage = when {
+            rawImage == null -> existing?.image
+            isProductMediaRef(rawImage) -> rawImage
+            rawImage.startsWith("/") -> existing?.image?.takeIf { isProductMediaRef(it) }
+            else -> rawImage
+        }
         return ProductEntity(
             id = change.id,
             familyId = familyId,
@@ -185,7 +197,7 @@ object SyncCodec {
             name = d.optString("name") ?: existing?.name ?: "",
             spec = if (specObj != null) decodeSpec(specObj) else (existing?.spec ?: SpecEmbedded()),
             barcode = d.optString("barcode"),
-            image = d.optString("image") ?: existing?.image,
+            image = normalizedImage,
             evidenceCardId = d.optString("evidenceCardId"),
             brandIcon = d.optString("brandIcon"),
         )

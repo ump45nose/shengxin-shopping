@@ -38,6 +38,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import app.shengxin.shopping.sync.BrandIconCache
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -433,6 +435,8 @@ fun PaperLabeledInput(
     }
 }
 
+val LocalBrandIconCache = staticCompositionLocalOf<BrandIconCache?> { null }
+
 @Composable
 fun rememberLocalImageBitmap(path: String?, maxDim: Int = 512): ImageBitmap? {
     var bitmap by remember(path) { mutableStateOf<ImageBitmap?>(null) }
@@ -449,6 +453,22 @@ fun rememberLocalImageBitmap(path: String?, maxDim: Int = 512): ImageBitmap? {
 }
 
 @Composable
+fun rememberBrandIconBitmap(fileName: String?, maxDim: Int = 256): ImageBitmap? {
+    val cache = LocalBrandIconCache.current
+    var resolvedPath by remember(fileName, cache) {
+        mutableStateOf(cache?.peekCachedPath(fileName))
+    }
+    LaunchedEffect(fileName, cache) {
+        if (fileName.isNullOrBlank() || cache == null) {
+            resolvedPath = null
+        } else if (resolvedPath == null) {
+            resolvedPath = cache.getOrFetchPath(fileName)
+        }
+    }
+    return rememberLocalImageBitmap(resolvedPath, maxDim = maxDim)
+}
+
+@Composable
 fun ProductThumbnail(
     imagePath: String?,
     category: Category,
@@ -456,34 +476,57 @@ fun ProductThumbnail(
     cornerRadius: Dp,
     modifier: Modifier = Modifier,
     evidenceBadge: EvidenceSummary? = null,
+    brandIcon: String? = null,
 ) {
-    val bitmap = rememberLocalImageBitmap(imagePath, maxDim = 320)
+    val photoBitmap = rememberLocalImageBitmap(imagePath, maxDim = 320)
+    val iconBitmap = if (photoBitmap == null) rememberBrandIconBitmap(brandIcon, maxDim = 256) else null
     val shape = RoundedCornerShape(cornerRadius)
     Box(modifier = modifier.size(size)) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(shape)
-                    .background(PaperTokens.Card)
-                    .border(1.dp, PaperTokens.Border, shape),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(shape)
-                    .background(PaperTokens.Muted),
-                contentAlignment = Alignment.Center,
-            ) {
-                PcIcon(
-                    name = category.placeholderIcon(),
-                    size = if (size >= 60.dp) 28.dp else 20.dp,
-                    tint = PaperTokens.MutedForeground,
+        when {
+            photoBitmap != null -> {
+                Image(
+                    bitmap = photoBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(shape)
+                        .background(PaperTokens.Card)
+                        .border(1.dp, PaperTokens.Border, shape),
                 )
+            }
+            iconBitmap != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(shape)
+                        .background(PaperTokens.Card)
+                        .border(1.dp, PaperTokens.Border, shape)
+                        .padding(4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = iconBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(shape)
+                        .background(PaperTokens.Muted),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PcIcon(
+                        name = category.placeholderIcon(),
+                        size = if (size >= 60.dp) 28.dp else 20.dp,
+                        tint = PaperTokens.MutedForeground,
+                    )
+                }
             }
         }
         if (evidenceBadge != null) {

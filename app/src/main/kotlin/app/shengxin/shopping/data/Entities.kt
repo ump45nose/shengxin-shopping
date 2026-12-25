@@ -236,6 +236,29 @@ data class LocalReminderEntity(
     val updatedAtMs: Long,
 )
 
+// 本机私有表（不同步）：保存商品主图本机缓存路径、待上传状态和本机包装照片路径，避免同步本机绝对路径
+@Entity(tableName = "local_product_media")
+data class LocalProductMediaEntity(
+    @PrimaryKey val productId: String,
+    val photoPath: String?,
+    val pendingUpload: Boolean = false,
+    val remoteVersion: Long? = null,
+    val packagingPaths: String = "",
+)
+
+const val PRODUCT_MEDIA_PREFIX = "media:"
+
+fun productMediaRef(productId: String): String = "$PRODUCT_MEDIA_PREFIX$productId"
+
+fun isProductMediaRef(image: String?): Boolean =
+    !image.isNullOrBlank() && image.startsWith(PRODUCT_MEDIA_PREFIX)
+
+fun encodeLocalPaths(paths: List<String>): String =
+    paths.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n")
+
+fun decodeLocalPaths(raw: String?): List<String> =
+    raw?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.toList().orEmpty()
+
 data class QuoteDraft(
     val itemId: String,
     val productId: String,

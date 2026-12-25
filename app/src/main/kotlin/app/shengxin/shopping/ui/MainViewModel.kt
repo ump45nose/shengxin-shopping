@@ -6,16 +6,27 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
+import app.shengxin.core.Evidence
+import app.shengxin.core.EvidenceSource
+import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.OcrLine
 import app.shengxin.core.ParsedQuote
 import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
+import app.shengxin.core.changeNumber
+import app.shengxin.core.evidenceTypesFor
+import app.shengxin.core.markMismatch
+import app.shengxin.core.markVerified
 import app.shengxin.core.parseScreenshot
+import app.shengxin.core.recognizeNumbers
 import app.shengxin.core.restockEstimate
 import app.shengxin.core.unitPrice
 import app.shengxin.shopping.ShengxinApp
+import app.shengxin.shopping.data.EvidenceCardSeed
+import app.shengxin.shopping.data.EvidenceCardSeedPack
+import app.shengxin.shopping.data.EvidenceSeedLoader
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
@@ -40,8 +51,10 @@ import app.shengxin.shopping.sync.SyncManager
 import app.shengxin.shopping.sync.SyncStatusState
 import app.shengxin.shopping.ui.screens.AuthErrorTarget
 import app.shengxin.shopping.ui.screens.AuthFormState
+import app.shengxin.shopping.ui.screens.EvidenceVerifyUiState
 import app.shengxin.shopping.ui.screens.FamilyInviteUiState
 import app.shengxin.shopping.ui.screens.JoinFamilyUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,6 +63,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -57,6 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.math.BigDecimal
+import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -76,6 +91,7 @@ sealed interface AppScreen {
     data object Login : AppScreen
     data object JoinFamily : AppScreen
     data class FamilyInvite(val fromCreation: Boolean = false) : AppScreen
+    data class EvidenceCards(val fromOnboarding: Boolean = false) : AppScreen
     data object ItemList : AppScreen
     data class ItemForm(
         val editingItemId: String? = null,
@@ -88,6 +104,11 @@ sealed interface AppScreen {
         val itemId: String,
         val useAlternate: Boolean = false,
         val focusToken: Int = 0,
+    ) : AppScreen
+
+    data class EvidenceVerify(
+        val itemId: String? = null,
+        val useAlternate: Boolean = false,
     ) : AppScreen
 
     data class PurchaseLog(
@@ -132,6 +153,7 @@ class MainViewModel internal constructor(
     private val syncManager: SyncManager? = null,
     private val reminderScheduler: ReminderScheduler? = null,
     private val isXiaomiDevice: Boolean = ReminderPermissionHelper.isXiaomiDevice(),
+    private val evidenceSeedPackProvider: () -> EvidenceCardSeedPack = { EvidenceSeedLoader.loadFromAssets(application) },
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
@@ -146,6 +168,18 @@ class MainViewModel internal constructor(
 
     val itemSummaries: StateFlow<List<ItemSummary>> = repository.observeItemSummaries()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val addedEvidenceCardIds: StateFlow<Set<String>> = repository.observeAddedEvidenceCardIds()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    private val _evidenceSeedPack = MutableStateFlow(evidenceSeedPackProvider())
+    val evidenceSeedPack: StateFlow<EvidenceCardSeedPack> = _evidenceSeedPack.asStateFlow()
+
+    private val _isAddingEvidenceCards = MutableStateFlow(false)
+    val isAddingEvidenceCards: StateFlow<Boolean> = _isAddingEvidenceCards.asStateFlow()
+
+    private val _evidenceVerifyState = MutableStateFlow(EvidenceVerifyUiState())
+    val evidenceVerifyState: StateFlow<EvidenceVerifyUiState> = _evidenceVerifyState.asStateFlow()
 
     val pendingSyncInfo: StateFlow<PendingSyncInfo> = repository.observePendingSyncInfo()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PendingSyncInfo())
@@ -195,6 +229,7 @@ class MainViewModel internal constructor(
     private val latestDraftSeq = ConcurrentHashMap<Pair<String, Boolean>, Long>()
     private var inviteLookupJob: Job? = null
     private var serverCheckJob: Job? = null
+    private var aiLookupJob: Job? = null
     private var deferredShare: SharePayload? = null
 
     init {
@@ -487,7 +522,8 @@ class MainViewModel internal constructor(
             try {
                 val family = manager.joinFamily(state.code)
                 _joinFamilyState.value = JoinFamilyUiState()
-                enterListOrDeferredShare()
+                runCatching { manager.syncNow(pullAfterPush = true) }
+                enterOnboardingOrList()
                 showToast("已加入「${family.name}」")
             } catch (e: ApiException) {
                 if (e.errorCode == "already_in_family") {
@@ -620,6 +656,554 @@ class MainViewModel internal constructor(
             handleShare(stashed)
         } else {
             openList()
+        }
+    }
+
+    fun proceedAfterFamilyCreation() {
+        viewModelScope.launch {
+            enterOnboardingOrList()
+        }
+    }
+
+    private suspend fun enterOnboardingOrList() {
+        val stashed = deferredShare
+        deferredShare = null
+        if (stashed != null) {
+            handleShare(stashed)
+            return
+        }
+        if (!repository.hasActiveItems()) {
+            detailRequest.value = null
+            _uiState.update {
+                it.copy(
+                    screen = AppScreen.EvidenceCards(fromOnboarding = true),
+                    pendingShare = null,
+                )
+            }
+        } else {
+            openList()
+        }
+    }
+
+    // ---- 阶段 3 证据卡开箱与新品核查 ----
+
+    fun openEvidenceCards(fromOnboarding: Boolean = false) {
+        aiLookupJob?.cancel()
+        detailRequest.value = null
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.EvidenceCards(fromOnboarding = fromOnboarding),
+                pendingShare = null,
+            )
+        }
+    }
+
+    fun addSelectedEvidenceCards(cards: List<EvidenceCardSeed>) {
+        if (cards.isEmpty() || _isAddingEvidenceCards.value) return
+        viewModelScope.launch {
+            _isAddingEvidenceCards.value = true
+            try {
+                val created = repository.addEvidenceCards(
+                    cards = cards,
+                    checkedBy = _evidenceSeedPack.value.checkedBy,
+                )
+                openList()
+                if (created.isNotEmpty()) {
+                    showToast("已加入 ${created.size} 项")
+                } else {
+                    showToast("所选商品已在清单中")
+                }
+            } finally {
+                _isAddingEvidenceCards.value = false
+            }
+        }
+    }
+
+    fun openEvidenceVerify(itemId: String, useAlternate: Boolean = false) {
+        aiLookupJob?.cancel()
+        detailRequest.value = itemId to useAlternate
+        _evidenceVerifyState.value = EvidenceVerifyUiState(isNewProductMode = false)
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.EvidenceVerify(itemId = itemId, useAlternate = useAlternate),
+                pendingShare = null,
+            )
+        }
+    }
+
+    fun openNewProductVerify() {
+        aiLookupJob?.cancel()
+        detailRequest.value = null
+        _evidenceVerifyState.value = EvidenceVerifyUiState(
+            isNewProductMode = true,
+            draftCategory = Category.TISSUE,
+            draftEvidence = defaultDraftEvidenceFor(Category.TISSUE),
+        )
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.EvidenceVerify(itemId = null, useAlternate = false),
+                pendingShare = null,
+            )
+        }
+    }
+
+    fun updateVerifyDraftName(name: String) {
+        _evidenceVerifyState.update { it.copy(draftName = name, nameError = null) }
+    }
+
+    fun updateVerifyDraftCategory(category: Category) {
+        _evidenceVerifyState.update { state ->
+            if (!state.isNewProductMode || state.draftCategory == category) return@update state
+            val existingByType = state.draftEvidence.associateBy { it.type }
+            val nextEvidence = evidenceTypesFor(category).map { type ->
+                existingByType[type] ?: Evidence(
+                    id = "draft_$type",
+                    updatedBy = currentActorNickname(),
+                    productId = "draft",
+                    type = type,
+                    status = EvidenceStatus.UNKNOWN,
+                    source = EvidenceSource.PACKAGING,
+                )
+            }
+            state.copy(draftCategory = category, draftEvidence = nextEvidence)
+        }
+    }
+
+    fun handlePackagingImageUri(uri: Uri) {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        if (_evidenceVerifyState.value.isBusy) return
+        viewModelScope.launch {
+            _evidenceVerifyState.update {
+                it.copy(isRecognizingPackaging = true, ocrError = null, aiError = null)
+            }
+            val imported = ImageStorage.importPackagingPhoto(getApplication(), uri)
+            if (imported == null) {
+                _evidenceVerifyState.update {
+                    it.copy(isRecognizingPackaging = false, ocrError = "读取包装照片失败，请重试")
+                }
+                return@launch
+            }
+            val ocrLines = ocrEngine?.let { engine ->
+                runCatching { engine.recognizeFile(imported.screenshotPath) }.getOrElse { emptyList() }
+            }.orEmpty()
+            applyPackagingOcrLines(
+                itemId = screen.itemId,
+                useAlternate = screen.useAlternate,
+                packagingPath = imported.screenshotPath,
+                thumbnailPath = imported.thumbnailPath,
+                ocrLines = ocrLines,
+            )
+        }
+    }
+
+    internal suspend fun applyPackagingOcrLines(
+        itemId: String?,
+        useAlternate: Boolean,
+        packagingPath: String,
+        thumbnailPath: String?,
+        ocrLines: List<OcrLine>,
+    ) {
+        val recognized = recognizeNumbers(ocrLines)
+        if (itemId != null) {
+            val scanResult = repository.recordPackagingScan(
+                itemId = itemId,
+                useAlternate = useAlternate,
+                packagingPath = packagingPath,
+                thumbnailPath = thumbnailPath,
+                recognized = recognized,
+            )
+            if (scanResult.matchedTypes.isEmpty()) {
+                _evidenceVerifyState.update {
+                    it.copy(
+                        isRecognizingPackaging = false,
+                        ocrError = "未读到编号 · 照片模糊",
+                    )
+                }
+            } else {
+                _evidenceVerifyState.update {
+                    it.copy(isRecognizingPackaging = false, ocrError = null)
+                }
+                showToast("已读出 ${scanResult.matchedTypes.size} 项编号")
+            }
+        } else {
+            val current = _evidenceVerifyState.value
+            val requiredTypes = evidenceTypesFor(current.draftCategory)
+            val hitsByType = linkedMapOf<String, String>()
+            for (hit in recognized) {
+                if (hit.type in requiredTypes && hit.type !in hitsByType) {
+                    hitsByType[hit.type] = hit.number
+                }
+            }
+            val actor = currentActorNickname()
+            val byType = current.draftEvidence.associateBy { it.type }
+            val nextEvidence = requiredTypes.map { type ->
+                val existing = byType[type] ?: Evidence(
+                    id = "draft_$type",
+                    updatedBy = actor,
+                    productId = "draft",
+                    type = type,
+                    status = EvidenceStatus.UNKNOWN,
+                    source = EvidenceSource.PACKAGING,
+                )
+                val number = hitsByType[type]
+                if (number == null) {
+                    existing
+                } else if (existing.status == EvidenceStatus.VERIFIED && existing.number == number) {
+                    existing
+                } else {
+                    existing.copy(
+                        source = EvidenceSource.PACKAGING,
+                        status = EvidenceStatus.PENDING,
+                        number = number,
+                        officialOpenedAt = null,
+                        checkedBy = null,
+                        checkedOn = null,
+                        excerpt = null,
+                        sourceLink = null,
+                        notes = null,
+                    )
+                }
+            }
+            _evidenceVerifyState.update { state ->
+                state.copy(
+                    isRecognizingPackaging = false,
+                    draftPackagingPaths = (state.draftPackagingPaths + packagingPath).distinct(),
+                    draftThumbnailPath = state.draftThumbnailPath ?: thumbnailPath,
+                    draftEvidence = nextEvidence,
+                    ocrError = if (hitsByType.isEmpty()) "未读到编号 · 照片模糊" else null,
+                )
+            }
+            if (hitsByType.isNotEmpty()) {
+                showToast("已读出 ${hitsByType.size} 项编号")
+            }
+        }
+    }
+
+    fun recordOfficialPageOpened(type: String, openedUrl: String) {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        val now = Instant.now()
+        if (screen.itemId != null) {
+            viewModelScope.launch {
+                repository.recordOfficialPageOpened(
+                    itemId = screen.itemId,
+                    useAlternate = screen.useAlternate,
+                    type = type,
+                    openedUrl = openedUrl,
+                    openedAt = now,
+                )
+            }
+        } else {
+            _evidenceVerifyState.update { state ->
+                val updated = state.draftEvidence.map { ev ->
+                    if (ev.type == type) {
+                        ev.copy(
+                            officialOpenedAt = now,
+                            sourceLink = openedUrl.takeIf { it.isNotBlank() } ?: ev.sourceLink,
+                        )
+                    } else ev
+                }
+                state.copy(draftEvidence = updated)
+            }
+        }
+    }
+
+    fun markEvidenceVerified(type: String) {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        if (screen.itemId != null) {
+            viewModelScope.launch {
+                runCatching {
+                    repository.markEvidenceVerified(
+                        itemId = screen.itemId,
+                        useAlternate = screen.useAlternate,
+                        type = type,
+                    )
+                }.onSuccess {
+                    showToast("已标为已核")
+                }.onFailure { err ->
+                    showToast(err.message ?: "请先打开官方查询页")
+                }
+            }
+        } else {
+            val actor = currentActorNickname()
+            val current = _evidenceVerifyState.value
+            val target = current.draftEvidence.firstOrNull { it.type == type } ?: return
+            val result = runCatching {
+                require(target.officialOpenedAt != null) { "请先打开官方查询页" }
+                val prepared = if (target.source == EvidenceSource.AI) {
+                    target.copy(source = EvidenceSource.PACKAGING)
+                } else {
+                    target
+                }
+                prepared.markVerified(checkedBy = actor, checkedOn = LocalDate.now())
+            }
+            result.onSuccess { verified ->
+                _evidenceVerifyState.update { state ->
+                    state.copy(draftEvidence = state.draftEvidence.map { if (it.type == type) verified else it })
+                }
+                showToast("已标为已核")
+            }.onFailure { err ->
+                showToast(err.message ?: "请先打开官方查询页")
+            }
+        }
+    }
+
+    fun markEvidenceMismatch(type: String) {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        if (screen.itemId != null) {
+            viewModelScope.launch {
+                runCatching {
+                    repository.markEvidenceMismatch(
+                        itemId = screen.itemId,
+                        useAlternate = screen.useAlternate,
+                        type = type,
+                    )
+                }.onSuccess {
+                    showToast("已标为未知（与官方不符）")
+                }.onFailure { err ->
+                    showToast(err.message ?: "请先打开官方查询页")
+                }
+            }
+        } else {
+            val current = _evidenceVerifyState.value
+            val target = current.draftEvidence.firstOrNull { it.type == type } ?: return
+            runCatching {
+                require(target.officialOpenedAt != null) { "请先打开官方查询页" }
+                val prepared = if (target.source == EvidenceSource.AI) {
+                    target.copy(source = EvidenceSource.PACKAGING)
+                } else {
+                    target
+                }
+                prepared.markMismatch()
+            }.onSuccess { mismatched ->
+                _evidenceVerifyState.update { state ->
+                    state.copy(draftEvidence = state.draftEvidence.map { if (it.type == type) mismatched else it })
+                }
+                showToast("已标为未知（与官方不符）")
+            }.onFailure { err ->
+                showToast(err.message ?: "请先打开官方查询页")
+            }
+        }
+    }
+
+    fun updateEvidenceNumber(type: String, newNumber: String?) {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        if (screen.itemId != null) {
+            viewModelScope.launch {
+                repository.updateEvidenceNumber(
+                    itemId = screen.itemId,
+                    useAlternate = screen.useAlternate,
+                    type = type,
+                    newNumber = newNumber,
+                )
+                showToast(if (newNumber.isNullOrBlank()) "已清空编号" else "编号已更新，状态回到待核")
+            }
+        } else {
+            val cleaned = newNumber?.trim()?.takeIf { it.isNotEmpty() }
+            _evidenceVerifyState.update { state ->
+                val next = state.draftEvidence.map { ev ->
+                    if (ev.type != type) {
+                        ev
+                    } else if (cleaned == null) {
+                        ev.copy(
+                            number = null,
+                            status = EvidenceStatus.UNKNOWN,
+                            source = EvidenceSource.PACKAGING,
+                            officialOpenedAt = null,
+                            checkedBy = null,
+                            checkedOn = null,
+                            excerpt = null,
+                            sourceLink = null,
+                        )
+                    } else {
+                        ev.changeNumber(cleaned).copy(source = EvidenceSource.PACKAGING)
+                    }
+                }
+                state.copy(draftEvidence = next, ocrError = null)
+            }
+            showToast(if (cleaned == null) "已清空编号" else "编号已更新，状态回到待核")
+        }
+    }
+
+    fun triggerAiEvidenceLookup() {
+        val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
+        if (_evidenceVerifyState.value.isBusy) return
+        val manager = syncManager
+        val currentSession = manager?.sessionStore?.session?.value
+        if (manager == null || currentSession == null || !currentSession.hasValidToken || currentSession.family == null) {
+            _evidenceVerifyState.update { it.copy(aiError = "请先登录并加入家庭后再使用 AI 补查") }
+            return
+        }
+
+        aiLookupJob?.cancel()
+        aiLookupJob = viewModelScope.launch {
+            val category: Category
+            val brand: String
+            val productName: String
+            val spec: Spec
+            val currentEvidence: List<Evidence>
+
+            if (screen.itemId != null) {
+                val currentDetail = itemDetail.value
+                    ?.takeIf { it.item.id == screen.itemId && it.useAlternate == screen.useAlternate }
+                    ?: repository.observeItemDetail(screen.itemId, screen.useAlternate).first()
+                    ?: return@launch
+                category = currentDetail.item.category
+                val active = currentDetail.activeProduct ?: currentDetail.preferredProduct
+                brand = active?.brand.orEmpty()
+                productName = active?.name?.takeIf { it.isNotBlank() } ?: currentDetail.item.name
+                spec = active?.spec ?: currentDetail.latestQuote?.spec ?: Spec()
+                currentEvidence = currentDetail.evidence
+            } else {
+                val state = _evidenceVerifyState.value
+                val cleanName = state.draftName.trim()
+                if (cleanName.isEmpty()) {
+                    _evidenceVerifyState.update { it.copy(nameError = "请先填写商品名") }
+                    return@launch
+                }
+                category = state.draftCategory
+                brand = ""
+                productName = cleanName
+                spec = Spec()
+                currentEvidence = state.draftEvidence
+            }
+
+            val byType = currentEvidence.filterNot { it.deleted }.associateBy { it.type }
+            val missingTypes = evidenceTypesFor(category).filter { type ->
+                val ev = byType[type]
+                ev == null || ev.status == EvidenceStatus.UNKNOWN
+            }
+            if (missingTypes.isEmpty()) {
+                showToast("所有证据项已有线索或已核对")
+                return@launch
+            }
+
+            _evidenceVerifyState.update {
+                it.copy(
+                    aiLoadingTypes = missingTypes.toSet(),
+                    aiError = null,
+                    ocrError = null,
+                )
+            }
+            try {
+                val resp = manager.lookupEvidence(
+                    brand = brand,
+                    name = productName,
+                    spec = spec,
+                    category = category,
+                    missingTypes = missingTypes,
+                )
+                val updatedCount = if (screen.itemId != null) {
+                    repository.applyAiLookupResults(
+                        itemId = screen.itemId,
+                        useAlternate = screen.useAlternate,
+                        items = resp.items,
+                    )
+                } else {
+                    val clueByType = resp.items.associateBy { it.type }
+                    var count = 0
+                    _evidenceVerifyState.update { state ->
+                        val next = state.draftEvidence.map { ev ->
+                            if (ev.status != EvidenceStatus.UNKNOWN) return@map ev
+                            val clue = clueByType[ev.type] ?: return@map ev
+                            val hasContent = !clue.number.isNullOrBlank() ||
+                                !clue.excerpt.isNullOrBlank() ||
+                                !clue.sourceLink.isNullOrBlank()
+                            if (!hasContent) return@map ev
+                            count++
+                            ev.copy(
+                                source = EvidenceSource.AI,
+                                status = EvidenceStatus.PENDING,
+                                number = clue.number,
+                                excerpt = clue.excerpt,
+                                sourceLink = clue.sourceLink,
+                                officialOpenedAt = null,
+                                checkedBy = null,
+                                checkedOn = null,
+                                notes = null,
+                            )
+                        }
+                        state.copy(draftEvidence = next)
+                    }
+                    count
+                }
+                _evidenceVerifyState.update {
+                    it.copy(
+                        aiLoadingTypes = emptySet(),
+                        aiError = null,
+                        aiRemainingToday = resp.remainingToday,
+                    )
+                }
+                if (updatedCount > 0) {
+                    showToast("AI 补充 $updatedCount 项待核 · 今日剩余 ${resp.remainingToday} 次")
+                } else {
+                    showToast("AI 未查到公开依据 · 今日剩余 ${resp.remainingToday} 次")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                _evidenceVerifyState.update {
+                    it.copy(
+                        aiLoadingTypes = emptySet(),
+                        aiError = formatEvidenceLookupError(e),
+                        aiRemainingToday = e.remainingToday ?: it.aiRemainingToday,
+                    )
+                }
+            } catch (e: Exception) {
+                _evidenceVerifyState.update {
+                    it.copy(
+                        aiLoadingTypes = emptySet(),
+                        aiError = formatEvidenceLookupError(e),
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveNewProductFromVerify() {
+        val state = _evidenceVerifyState.value
+        if (!state.isNewProductMode || state.isBusy) return
+        val cleanName = state.draftName.trim()
+        if (cleanName.isEmpty()) {
+            _evidenceVerifyState.update { it.copy(nameError = "请填写商品名") }
+            return
+        }
+        viewModelScope.launch {
+            _evidenceVerifyState.update { it.copy(isSavingNewItem = true, nameError = null) }
+            try {
+                val created = repository.createItemFromVerification(
+                    name = cleanName,
+                    brand = "",
+                    category = state.draftCategory,
+                    spec = Spec(),
+                    evidenceDrafts = state.draftEvidence,
+                    packagingPaths = state.draftPackagingPaths,
+                    thumbnailPath = state.draftThumbnailPath,
+                )
+                _evidenceVerifyState.value = EvidenceVerifyUiState()
+                openItemDetail(created.id)
+                showToast("已加入清单")
+            } catch (e: Exception) {
+                _evidenceVerifyState.update { it.copy(isSavingNewItem = false) }
+                showToast(e.message ?: "保存失败")
+            }
+        }
+    }
+
+    private fun currentActorNickname(): String =
+        syncManager?.sessionStore?.session?.value?.user?.nickname?.takeIf { it.isNotBlank() }
+            ?: LOCAL_NICKNAME
+
+    private fun defaultDraftEvidenceFor(category: Category): List<Evidence> {
+        val actor = currentActorNickname()
+        return evidenceTypesFor(category).map { type ->
+            Evidence(
+                id = "draft_$type",
+                updatedBy = actor,
+                productId = "draft",
+                type = type,
+                status = EvidenceStatus.UNKNOWN,
+                source = EvidenceSource.PACKAGING,
+            )
         }
     }
 
@@ -1125,7 +1709,25 @@ class MainViewModel internal constructor(
                 true
             }
             is AppScreen.FamilyInvite -> {
-                enterListOrDeferredShare()
+                if (current.fromCreation) {
+                    proceedAfterFamilyCreation()
+                } else {
+                    enterListOrDeferredShare()
+                }
+                true
+            }
+            is AppScreen.EvidenceCards -> {
+                openList()
+                true
+            }
+            is AppScreen.EvidenceVerify -> {
+                aiLookupJob?.cancel()
+                _evidenceVerifyState.value = EvidenceVerifyUiState()
+                if (current.itemId != null) {
+                    openItemDetail(current.itemId, current.useAlternate)
+                } else {
+                    openList()
+                }
                 true
             }
             is AppScreen.QaPreview -> {

@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.Evidence
+import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Quote
@@ -70,6 +71,7 @@ import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.Verdict
+import app.shengxin.core.evidenceTypesFor
 import app.shengxin.core.unitPrice
 import app.shengxin.core.verdict
 import app.shengxin.shopping.data.ItemDetailData
@@ -114,6 +116,7 @@ fun ItemDetailScreen(
     onSwitchSlot: (Boolean) -> Unit,
     onPromoteAlternateToPreferred: () -> Unit = {},
     onOpenPurchaseLog: () -> Unit = {},
+    onOpenEvidenceVerify: () -> Unit = {},
     onScheduleDebugReminder: (() -> Unit)? = null,
     onEditItem: () -> Unit,
     onDeleteItem: () -> Unit,
@@ -531,6 +534,7 @@ fun ItemDetailScreen(
                 ) {
                     ProductThumbnail(
                         imagePath = detail.activeProduct?.image ?: detail.preferredProduct?.image,
+                        brandIcon = detail.activeProduct?.brandIcon ?: detail.preferredProduct?.brandIcon,
                         category = item.category,
                         size = 64.dp,
                         cornerRadius = PaperTokens.RadiusLg,
@@ -585,7 +589,10 @@ fun ItemDetailScreen(
                         }
                     }
                     Spacer(Modifier.weight(1f))
-                    EvidenceBadge(summary = detail.evidenceSummary)
+                    EvidenceBadge(
+                        summary = detail.evidenceSummary,
+                        onClick = if (!isQaMode) onOpenEvidenceVerify else null,
+                    )
                 }
 
                 // 识别失败 / 可疑出错条（U3-manual / 草稿待确认）
@@ -1066,14 +1073,48 @@ fun ItemDetailScreen(
                     }
                 }
 
-                // 「证据」区（阶段 1 默认显示「未知」）
+                // 「证据」区（点击进入新品核查页 U5-verify）
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 32.dp),
                 ) {
-                    PaperSectionHeader(icon = PcIconName.CHECK, title = "证据")
-                    EvidenceSectionList(evidence = detail.evidence)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PaperSectionHeader(icon = PcIconName.CHECK, title = "证据")
+                        Spacer(Modifier.weight(1f))
+                        if (!isQaMode) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(bottom = 10.dp)
+                                    .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                                    .clickable(role = Role.Button, onClick = onOpenEvidenceVerify)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "核查",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = PaperTokens.Primary,
+                                )
+                                PcIcon(
+                                    name = PcIconName.CHEVRON_RIGHT,
+                                    size = 14.dp,
+                                    tint = PaperTokens.Primary,
+                                )
+                            }
+                        }
+                    }
+                    EvidenceSectionList(
+                        category = item.category,
+                        evidence = detail.evidence,
+                        onOpenVerify = if (!isQaMode) onOpenEvidenceVerify else null,
+                    )
                 }
 
                 // R3：底部留出悬浮操作栏 + 系统导航栏高度，保证最后一行可完整滚到栏上方
@@ -1201,12 +1242,22 @@ private fun CapsuleTab(
 }
 
 @Composable
-private fun EvidenceBadge(summary: EvidenceSummary) {
+private fun EvidenceBadge(
+    summary: EvidenceSummary,
+    onClick: (() -> Unit)? = null,
+) {
     val (icon, color) = when (summary) {
         EvidenceSummary.VERIFIED -> PcIconName.OK to PaperTokens.Success
         EvidenceSummary.PARTIAL, EvidenceSummary.UNKNOWN -> PcIconName.WARNING to PaperTokens.Warning
     }
     Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+            .then(
+                if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick)
+                else Modifier
+            )
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1713,64 +1764,51 @@ private fun QuoteFieldsPrimaryRow(
 }
 
 @Composable
-private fun EvidenceSectionList(evidence: List<Evidence>) {
-    if (evidence.isEmpty()) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 56.dp)
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                PcIcon(name = PcIconName.WARNING, size = 18.dp, tint = PaperTokens.Warning)
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "安全证据",
-                        fontFamily = PaperTokens.UiFont,
-                        fontSize = 15.sp,
-                        color = PaperTokens.Foreground,
-                    )
-                    Text(
-                        text = "—",
-                        fontFamily = PaperTokens.UiFont,
-                        fontSize = 12.sp,
-                        color = PaperTokens.MutedForeground,
-                    )
-                }
-                Text(
-                    text = "未知",
-                    fontFamily = PaperTokens.UiFont,
-                    fontSize = 13.sp,
-                    color = PaperTokens.Warning,
-                )
-            }
-            HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
-        }
-        return
-    }
-
-    val sorted = evidence.sortedBy {
-        when (it.status) {
-            EvidenceStatus.UNKNOWN -> 0
-            EvidenceStatus.PENDING -> 1
-            EvidenceStatus.VERIFIED -> 2
-        }
-    }
+private fun EvidenceSectionList(
+    category: app.shengxin.core.Category,
+    evidence: List<Evidence>,
+    onOpenVerify: (() -> Unit)? = null,
+) {
+    val byType = evidence.filterNot { it.deleted }.associateBy { it.type }
+    val ordered = evidenceTypesFor(category).map { type ->
+        byType[type] ?: Evidence(
+            id = "detail_placeholder_$type",
+            updatedBy = "我",
+            productId = "",
+            type = type,
+            status = EvidenceStatus.UNKNOWN,
+            source = EvidenceSource.PACKAGING,
+        )
+    } + evidence.filterNot { it.deleted || it.type in evidenceTypesFor(category) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        sorted.forEachIndexed { idx, entry ->
+        ordered.forEachIndexed { idx, entry ->
             HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
             val (icon, tint, label) = when (entry.status) {
                 EvidenceStatus.UNKNOWN -> Triple(PcIconName.WARNING, PaperTokens.Warning, "未知")
                 EvidenceStatus.PENDING -> Triple(PcIconName.CLOCK, PaperTokens.Info, "待核")
                 EvidenceStatus.VERIFIED -> Triple(PcIconName.OK, PaperTokens.Success, "已核")
             }
+            val subText = buildList {
+                entry.number?.takeIf { it.isNotBlank() }?.let(::add)
+                if (entry.status == EvidenceStatus.VERIFIED) {
+                    val checker = listOfNotNull(
+                        entry.checkedBy?.takeIf { it.isNotBlank() },
+                        entry.checkedOn?.let(::formatMonthDay),
+                    ).joinToString(" · ")
+                    if (checker.isNotEmpty()) add(checker)
+                } else if (entry.notes == "与官方不符") {
+                    add("与官方不符")
+                }
+            }.joinToString(" · ").ifEmpty { "—" }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(
+                        if (onOpenVerify != null) Modifier.clickable(role = Role.Button, onClick = onOpenVerify)
+                        else Modifier
+                    )
                     .defaultMinSize(minHeight = 56.dp)
                     .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1785,7 +1823,7 @@ private fun EvidenceSectionList(evidence: List<Evidence>) {
                         color = PaperTokens.Foreground,
                     )
                     Text(
-                        text = entry.number ?: "—",
+                        text = subText,
                         fontFamily = PaperTokens.UiFont,
                         fontSize = 12.sp,
                         color = PaperTokens.MutedForeground,
@@ -1798,8 +1836,11 @@ private fun EvidenceSectionList(evidence: List<Evidence>) {
                     fontSize = 13.sp,
                     color = tint,
                 )
+                if (onOpenVerify != null) {
+                    PcIcon(name = PcIconName.CHEVRON_RIGHT, size = 14.dp, tint = PaperTokens.Faint)
+                }
             }
-            if (idx == sorted.lastIndex) {
+            if (idx == ordered.lastIndex) {
                 HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
             }
         }

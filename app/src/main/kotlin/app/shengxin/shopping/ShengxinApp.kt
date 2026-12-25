@@ -9,6 +9,8 @@ import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.reminder.AndroidAlarmPlatform
 import app.shengxin.shopping.reminder.ReminderScheduler
 import app.shengxin.shopping.sync.AndroidNetworkMonitor
+import app.shengxin.shopping.sync.AndroidProductMediaIo
+import app.shengxin.shopping.sync.BrandIconCache
 import app.shengxin.shopping.sync.EncryptedSessionStore
 import app.shengxin.shopping.sync.SessionStore
 import app.shengxin.shopping.sync.ShengxinApiClient
@@ -48,6 +50,8 @@ class ShengxinApp : Application() {
         )
     }
     val apiClient: ShengxinApiClient by lazy { ShengxinApiClient() }
+    val brandIconCache: BrandIconCache by lazy { BrandIconCache(this, apiClient, sessionStore) }
+    val productMediaIo: AndroidProductMediaIo by lazy { AndroidProductMediaIo(this) }
     val networkMonitor: AndroidNetworkMonitor by lazy { AndroidNetworkMonitor(this) }
     val syncManager: SyncManager by lazy {
         SyncManager(
@@ -57,6 +61,7 @@ class ShengxinApp : Application() {
             networkMonitor = networkMonitor,
             scope = appScope,
             onCancelAllReminders = { reminderScheduler.cancelAll() },
+            productMediaIo = productMediaIo,
         ).also { it.start() }
     }
 
