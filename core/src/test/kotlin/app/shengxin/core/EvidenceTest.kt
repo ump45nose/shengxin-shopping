@@ -6,6 +6,8 @@ import kotlin.test.*
 
 class EvidenceTest {
     @Test fun categoryChecklistIsOrdered() {
+        assertEquals("https://www.qybz.org.cn/user/toSearch", officialQueryUrl("执行标准", "Q/VD 001-2023"))
+        assertEquals(officialQueryUrls["执行标准"], officialQueryUrl("执行标准", "QB/T 5290-2018"))
         val paper = listOf("执行标准", "卫生标准", "生产许可证", "抽检·召回")
         val wipes = listOf("执行标准", "卫生标准", "消毒产品卫生许可证（或备案）", "抽检·召回")
         val cleaner = listOf("执行标准", "生产许可证", "抽检·召回")

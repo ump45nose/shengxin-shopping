@@ -25,7 +25,7 @@ class EvidenceSeedTest {
         for (card in seed.cards) {
             require(card.id.matches(Regex("[a-z0-9]+(-[a-z0-9]+)*")) && card.brand.isNotBlank() && card.name.isNotBlank())
             require(card.spec.all { (key, value) -> key in fields && (value == null || value > 0) })
-            require(card.stores.isNotEmpty() && card.stores.all { it in setOf("京东", "山姆", "盒马", "快乐猴") })
+            require(card.stores.all { it in setOf("京东", "山姆", "盒马", "快乐猴") })
             require(card.brandIcon == null || iconName.matches(card.brandIcon))
             require(card.evidence.map { it.type }.sorted() == evidenceTypesFor(card.category).sorted()) { card.id }
             for (entry in card.evidence) {
@@ -47,6 +47,8 @@ class EvidenceSeedTest {
 
     @Test fun format() {
         validate(example)
+        validate(example.replace("[\"京东\"]", "[]"))
+        assertFailsWith<IllegalArgumentException> { validate(example.replace("京东", "待查")) }
         for (value in listOf("执行标准原文", "https://example.org/std", "2026-12-25")) {
             assertFailsWith<IllegalArgumentException> { validate(example.replace("\"$value\"", "null")) }
         }

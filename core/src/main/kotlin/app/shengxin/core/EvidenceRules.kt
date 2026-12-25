@@ -20,10 +20,15 @@ val officialQueryUrls = mapOf(
     "卫生标准" to "https://openstd.samr.gov.cn/bzgk/gb/",
     "生产许可证" to "https://psp.e-cqs.cn/aeaPP/pp/query/certificateQuery/publicityInfo.jsp",
     DISINFECTION to "https://credit.jdzx.net.cn/xdcp/",
-    "备案号" to "https://datasearch.nmpa.gov.cn/datasearch/home-index.html",
+    "备案号" to "https://www.nmpa.gov.cn/datasearch/home-index.html",
     "抽检·召回" to "https://www.samrdprc.org.cn/qxzh/",
     "3C证书号" to "https://cx.cnca.cn/",
 )
+
+fun officialQueryUrl(type: String, number: String? = null): String? =
+    if (type == "执行标准" && number?.trim()?.startsWith("Q/", ignoreCase = true) == true) {
+        "https://www.qybz.org.cn/user/toSearch"
+    } else officialQueryUrls[type]
 
 fun Evidence.markVerified(checkedBy: String, checkedOn: LocalDate = LocalDate.now()): Evidence {
     require(officialOpenedAt != null) { "请先打开官方查询页" }

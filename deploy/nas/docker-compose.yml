@@ -1,6 +1,6 @@
 services:
   server:
-    image: ghcr.io/ump45nose/shengxin-shopping-server:${SERVER_TAG:?请指定已发布的 sha 镜像标签}
+    image: ghcr.io/ump45nose/shengxin-shopping-server:sha-b7340ef
     env_file:
       - ./secrets.env
     environment:
