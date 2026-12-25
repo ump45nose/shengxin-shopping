@@ -1,6 +1,6 @@
 services:
   server:
-    image: ghcr.io/ump45nose/shengxin-shopping-server:sha-b7340ef
+    image: ghcr.io/ump45nose/shengxin-shopping-server:sha-b888cd0
     env_file:
       - ./secrets.env
     environment:
