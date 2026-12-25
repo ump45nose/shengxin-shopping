@@ -1,6 +1,6 @@
 services:
   server:
-    image: ghcr.io/ump45nose/shengxin-shopping-server:sha-a05ac7f
+    image: ghcr.io/ump45nose/shengxin-shopping-server:sha-f998e60
     ports:
       - "100.100.246.29:18330:18330"
       - "192.168.31.201:18330:18330"
