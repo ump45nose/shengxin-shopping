@@ -26,7 +26,8 @@ fun main() {
         java.net.InetAddress.getLocalHost().hostAddress
     } else "127.0.0.1"
     embeddedServer(CIO, host = host, port = 18330) {
-        shopping(Path.of("/data/shengxin.db"), System.getenv("GIT_SHA") ?: "dev")
+        shopping(Path.of("/data/shengxin.db"), System.getenv("GIT_SHA") ?: "dev",
+            LookupClient(System.getenv("OPENAI_API_KEY"), proxy = System.getenv("HTTPS_PROXY")))
     }.start(wait = true)
 }
 
@@ -41,6 +42,7 @@ private suspend fun ApplicationCall.errorResponse(error: ApiError) {
     respond(HttpStatusCode.fromValue(error.status), buildJsonObject {
         put("error", error.code)
         put("message", error.message)
+        if (error.code == "ai_quota") put("remainingToday", 0)
         error.retry?.let { put("retryAfterSeconds", it) }
     })
 }
@@ -63,7 +65,10 @@ private val publicPaths = setOf("/api/v1/healthz", "/api/v1/auth/register", "/ap
 private val sessionKey = AttributeKey<String>("sessionHash")
 private val subscriptionKey = AttributeKey<String>("subscriptionFamily")
 
-internal fun Application.shopping(dbPath: Path, version: String, clock: () -> Long = System::currentTimeMillis) {
+internal fun Application.shopping(
+    dbPath: Path, version: String, lookup: LookupClient = LookupClient(null),
+    clock: () -> Long = System::currentTimeMillis,
+) {
     val database = Database(dbPath)
     val rateLimit = RateLimit()
     val subscribers = Subscribers()
@@ -79,6 +84,7 @@ internal fun Application.shopping(dbPath: Path, version: String, clock: () -> Lo
     }
     monitor.subscribe(ApplicationStopped) {
         backupJob.cancel()
+        lookup.close()
         database.close()
     }
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
@@ -159,6 +165,33 @@ internal fun Application.shopping(dbPath: Path, version: String, clock: () -> Lo
                 rateLimit.check(call, "join", clock())
                 val input = call.receive<Join>()
                 call.respond(call.authenticated { join(it, input.code, clock()) })
+            }
+            post("/evidence/lookup") {
+                val family = call.authenticated { it.requireFamily() }
+                val input = call.receive<LookupInput>()
+                input.validate()
+                lookup.ensureConfigured()
+                val remaining = withContext(Dispatchers.IO) {
+                    database.transaction { reserveLookup(family, clock()) }
+                }
+                val start = System.nanoTime()
+                val items = lookup.lookup(input)
+                log.info("补查耗时 {} ms，返回 {} 条", (System.nanoTime() - start) / 1_000_000, items.size)
+                call.respond(LookupResponse(items, remaining))
+            }
+            get("/icons/{file}") {
+                call.authenticated { it.requireFamily() }
+                val file = call.pathParameters["file"] ?: invalid()
+                if (!iconName.matches(file)) invalid()
+                call.sendImage(dbPath.parent.resolve("icons").resolve(file), ContentType.Image.PNG)
+            }
+            put("/media/{productId}") {
+                val family = call.authenticated { it.requireFamily() }
+                call.savePhoto(dbPath.parent.photo(family, call.pathParameters["productId"]))
+            }
+            get("/media/{productId}") {
+                val family = call.authenticated { it.requireFamily() }
+                call.sendImage(dbPath.parent.photo(family, call.pathParameters["productId"]), ContentType.Image.JPEG)
             }
             post("/sync/push") {
                 val input = call.receive<Push>()

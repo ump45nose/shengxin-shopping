@@ -8,6 +8,7 @@ kotlin { jvmToolchain(21) }
 application { mainClass.set("app.shengxin.server.ServerKt") }
 
 dependencies {
+    implementation(project(":core"))
     val ktor = "3.0.3"
     implementation("io.ktor:ktor-server-cio:$ktor")
     implementation("io.ktor:ktor-server-websockets:$ktor")
@@ -24,5 +25,6 @@ dependencies {
 }
 
 tasks.test {
+    inputs.files(rootProject.fileTree("seed") { include("evidence-cards.json") })
     testLogging { events("passed", "skipped", "failed") }
 }

@@ -21,6 +21,10 @@ internal class Database(private val path: Path) : AutoCloseable {
             it.execute("PRAGMA journal_mode=WAL")
         }
         transaction {
+            // 独立的限次表不改同步库版本，方便回滚到只认识 v1 的服务。
+            update("""CREATE TABLE IF NOT EXISTS lookup_quota (
+                family_id TEXT PRIMARY KEY REFERENCES families(id), day TEXT NOT NULL, used INTEGER NOT NULL
+            )""")
             val version = rows("PRAGMA user_version") { it.getInt(1) }.single()
             check(version <= migrations.size) { "数据库版本高于服务版本" }
             migrations.drop(version).forEachIndexed { index, statements ->
