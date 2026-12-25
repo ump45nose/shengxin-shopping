@@ -193,16 +193,16 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             coreFlow,
             db.localQuoteMediaDao().observeAll(),
             db.localQuoteDraftDao().observeByItem(itemId),
-        ) { detail, mediaList, draftEntity ->
+        ) { detail, mediaList, draftEntities ->
             if (detail == null) return@combine null
             val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
-            val draft = draftEntity?.toDomain()?.takeIf {
+            val draft = draftEntities.firstOrNull { entity ->
                 when {
-                    detail.activeProduct != null -> it.productId == detail.activeProduct.id
-                    !detail.useAlternate -> true
+                    detail.activeProduct != null -> entity.productId == detail.activeProduct.id
+                    !detail.useAlternate -> entity.productId != detail.alternateProduct?.id
                     else -> false
                 }
-            }
+            }?.toDomain()
             detail.copy(
                 screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
                 pendingDraft = draft,
@@ -431,12 +431,13 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
 
     suspend fun updateDraft(
         itemId: String,
+        productId: String,
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
         suspiciousSpecFields: Map<SpecField, String>,
     ): QuoteDraft? {
-        val existing = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
+        val existing = db.localQuoteDraftDao().getByItemAndProduct(itemId, productId)?.toDomain() ?: return null
         val updated = existing.copy(
             priceFen = priceFen?.takeIf { it > 0L },
             priceSuspicious = priceSuspicious,
@@ -459,8 +460,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         link: String?,
         screenshotPath: String?,
     ): QuoteDraft {
-        val existing = db.localQuoteDraftDao().getByItem(itemId)?.toDomain()
-            ?.takeIf { it.productId == productId }
+        val existing = db.localQuoteDraftDao().getByItemAndProduct(itemId, productId)?.toDomain()
         val draft = if (existing != null) {
             existing.copy(
                 priceFen = priceFen?.takeIf { it > 0L },
@@ -489,8 +489,16 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         return draft
     }
 
-    suspend fun discardDraft(itemId: String) {
-        db.localQuoteDraftDao().deleteByItem(itemId)
+    suspend fun discardDraft(itemId: String, productId: String) {
+        db.localQuoteDraftDao().deleteByItemAndProduct(itemId, productId)
+    }
+
+    suspend fun discardDraftForSlot(itemId: String, useAlternate: Boolean) {
+        val item = db.itemDao().getById(itemId)?.toCore() ?: return
+        val productId = if (useAlternate) item.alternateProductId else item.preferredProductId
+        if (productId != null) {
+            db.localQuoteDraftDao().deleteByItemAndProduct(itemId, productId)
+        }
     }
 
     suspend fun confirmEditDraft(
@@ -504,8 +512,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         updatedBy: String = LOCAL_NICKNAME,
     ): Quote? {
         if (priceFen <= 0L) return null
-        val draft = db.localQuoteDraftDao().getByItem(itemId)?.toDomain()
-            ?.takeIf { it.productId == productId }
+        val draft = db.localQuoteDraftDao().getByItemAndProduct(itemId, productId)?.toDomain()
         return persistConfirmedQuote(
             itemId = itemId,
             productId = draft?.productId ?: productId,
@@ -521,6 +528,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
 
     suspend fun promoteDraft(
         itemId: String,
+        productId: String,
         priceFen: Long,
         spec: Spec,
         store: String?,
@@ -528,7 +536,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         updatedBy: String = LOCAL_NICKNAME,
     ): Quote? {
         if (priceFen <= 0L) return null
-        val draft = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
+        val draft = db.localQuoteDraftDao().getByItemAndProduct(itemId, productId)?.toDomain() ?: return null
         return persistConfirmedQuote(
             itemId = itemId,
             productId = draft.productId,
@@ -595,7 +603,7 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
                     )
                 }
             }
-            db.localQuoteDraftDao().deleteByItem(itemId)
+            db.localQuoteDraftDao().deleteByItemAndProduct(itemId, productId)
         }
         return quote
     }

@@ -176,10 +176,13 @@ data class LocalQuoteMediaEntity(
     val screenshotPath: String?,
 )
 
-// 本机私有表（不同步）：保存分享进来尚未确认或未填完的报价草稿
-@Entity(tableName = "local_quote_drafts")
+// 本机私有表（不同步）：保存分享进来或编辑中尚未确认的报价草稿，按清单项与商品（首选/备用）各存一份
+@Entity(
+    tableName = "local_quote_drafts",
+    primaryKeys = ["itemId", "productId"],
+)
 data class LocalQuoteDraftEntity(
-    @PrimaryKey val itemId: String,
+    val itemId: String,
     val productId: String,
     val priceFen: Long?,
     val priceSuspicious: Boolean,

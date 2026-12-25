@@ -1,17 +1,25 @@
 package app.shengxin.shopping.ui
 
+import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
+import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.Item
+import app.shengxin.core.PriceLines
 import app.shengxin.core.SpecField
 import app.shengxin.core.Verdict
+import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.LOCAL_NICKNAME
 import app.shengxin.shopping.data.computeTopCenterSquareCrop
 import app.shengxin.shopping.data.decodeSuspiciousSpecs
 import app.shengxin.shopping.data.encodeSuspiciousSpecs
 import app.shengxin.shopping.ui.screens.buildDetailAlertMessage
 import app.shengxin.shopping.ui.screens.formatPreviousQuoteLine
 import app.shengxin.shopping.ui.screens.resolveHeroDisplay
+import app.shengxin.shopping.ui.screens.resolveSummaryRowDisplay
 import java.math.BigDecimal
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -218,5 +226,58 @@ class AppHelpersTest {
             formatPreviousQuoteLine(BigDecimal("1.67"), Verdict.BUY, CompareBasis.PER_100_PULLS),
         )
         assertNull(formatPreviousQuoteLine(null, null, CompareBasis.PER_100_PULLS))
+    }
+
+    @Test
+    fun resolvesSummaryRowDisplayForPendingDraftAndNormalStates() {
+        val item = Item(
+            updatedBy = LOCAL_NICKNAME,
+            name = "UXcheck",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val baseSummary = ItemSummary(
+            item = item,
+            preferredProduct = null,
+            latestQuote = null,
+            priceLines = PriceLines(BigDecimal("1.00"), BigDecimal("2.00")),
+            unitPrice = BigDecimal("2.50"),
+            verdict = Verdict.WAIT,
+            evidenceSummary = EvidenceSummary.UNKNOWN,
+            hasPendingDraft = true,
+        )
+
+        // R5：有草稿且有旧正式报价时，标记待确认并给出小号灰字「上次 …」
+        val pendingWithHistory = resolveSummaryRowDisplay(baseSummary)
+        assertTrue(pendingWithHistory.isPendingDraft)
+        assertEquals("上次 ¥2.50/百抽 · 等", pendingWithHistory.previousQuoteLine)
+
+        // 有草稿且有旧正式报价但未设好价线时，不带囤/买/等字样
+        val pendingNoGoodLine = resolveSummaryRowDisplay(
+            baseSummary.copy(
+                priceLines = PriceLines(null, null),
+                verdict = null,
+            )
+        )
+        assertTrue(pendingNoGoodLine.isPendingDraft)
+        assertEquals("上次 ¥2.50/百抽", pendingNoGoodLine.previousQuoteLine)
+
+        // 有草稿但尚无正式报价时，不显示「上次」行
+        val pendingNoHistory = resolveSummaryRowDisplay(
+            baseSummary.copy(
+                unitPrice = null,
+                verdict = null,
+            )
+        )
+        assertTrue(pendingNoHistory.isPendingDraft)
+        assertNull(pendingNoHistory.previousQuoteLine)
+
+        // 确认或放弃草稿后恢复正常显示，不显示「上次」行
+        val normal = resolveSummaryRowDisplay(baseSummary.copy(hasPendingDraft = false))
+        assertFalse(normal.isPendingDraft)
+        assertNull(normal.previousQuoteLine)
     }
 }

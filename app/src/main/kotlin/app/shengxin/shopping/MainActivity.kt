@@ -206,7 +206,9 @@ private fun ShengxinRoot(
                                 screenshotPath = shotPath,
                             )
                         },
-                        onDiscardDraft = { viewModel.discardDraft(currentDetail.item.id) },
+                        onDiscardDraft = {
+                            viewModel.discardDraft(currentDetail.item.id, currentDetail.useAlternate)
+                        },
                     )
                 }
             }

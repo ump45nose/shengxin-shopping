@@ -165,6 +165,7 @@ fun ItemSummaryRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val display = resolveSummaryRowDisplay(summary)
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
         Row(
@@ -198,38 +199,112 @@ fun ItemSummaryRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                SummarySubline(summary = summary)
+                if (display.isPendingDraft) {
+                    PendingSummarySubline(
+                        summary = summary,
+                        previousQuoteLine = display.previousQuoteLine,
+                    )
+                } else {
+                    SummarySubline(summary = summary)
+                }
             }
 
-            if (summary.hasPendingDraft) {
-                Box(
-                    modifier = Modifier
-                        .height(22.dp)
-                        .clip(RoundedCornerShape(PaperTokens.RadiusSm))
-                        .background(PaperTokens.Warning.copy(alpha = 0.14f))
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "待确认",
-                        fontFamily = PaperTokens.UiFont,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 12.sp,
-                        lineHeight = 14.sp,
-                        color = PaperTokens.Warning,
-                    )
-                }
-            } else {
-                Text(
-                    text = "—",
-                    fontFamily = PaperTokens.UiFont,
-                    fontSize = 13.sp,
-                    color = PaperTokens.MutedForeground,
-                )
-            }
+            Text(
+                text = "—",
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 13.sp,
+                color = PaperTokens.MutedForeground,
+            )
         }
         if (isLast) {
             HorizontalDivider(thickness = 1.dp, color = PaperTokens.Border)
+        }
+    }
+}
+
+internal data class SummaryRowDisplayState(
+    val isPendingDraft: Boolean,
+    val previousQuoteLine: String?,
+)
+
+internal fun resolveSummaryRowDisplay(summary: ItemSummary): SummaryRowDisplayState {
+    return if (summary.hasPendingDraft) {
+        SummaryRowDisplayState(
+            isPendingDraft = true,
+            previousQuoteLine = formatPreviousQuoteLine(
+                formalUnitPrice = summary.unitPrice,
+                formalVerdict = summary.verdict,
+                basis = summary.item.basis,
+            ),
+        )
+    } else {
+        SummaryRowDisplayState(
+            isPendingDraft = false,
+            previousQuoteLine = null,
+        )
+    }
+}
+
+@Composable
+private fun PendingSummarySubline(
+    summary: ItemSummary,
+    previousQuoteLine: String?,
+) {
+    val goodLine = summary.priceLines.goodLine
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "?",
+                fontFamily = PaperTokens.UiFont,
+                fontWeight = FontWeight.Medium,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = PaperTokens.MutedForeground,
+            )
+            Box(
+                modifier = Modifier
+                    .height(18.dp)
+                    .clip(RoundedCornerShape(PaperTokens.RadiusSm))
+                    .background(PaperTokens.Warning.copy(alpha = 0.14f))
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "待确认",
+                    fontFamily = PaperTokens.UiFont,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    color = PaperTokens.Warning,
+                )
+            }
+            if (previousQuoteLine == null && goodLine != null) {
+                Text(
+                    text = "· 线 ¥${formatUnitPrice(goodLine)}",
+                    fontFamily = PaperTokens.UiFont,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = PaperTokens.MutedForeground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
+        }
+        if (previousQuoteLine != null) {
+            Text(
+                text = previousQuoteLine,
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = PaperTokens.MutedForeground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+            )
         }
     }
 }

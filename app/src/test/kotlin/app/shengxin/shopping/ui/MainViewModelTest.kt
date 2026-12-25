@@ -289,7 +289,7 @@ class MainViewModelTest {
         assertEquals(24, detailAfterResume.latestQuote?.spec?.packs)
 
         // 放弃草稿后恢复原正式报价 24 包
-        relaunchedVm.discardDraft(item.id)
+        relaunchedVm.discardDraft(item.id, useAlternate = false)
         advanceUntilIdle()
         val detailAfterDiscard = repository.observeItemDetail(item.id).first()!!
         assertNull(detailAfterDiscard.pendingDraft)
@@ -325,5 +325,130 @@ class MainViewModelTest {
         assertEquals(Spec(layers = 3, pulls = 100, packs = 24), detail.latestQuote?.spec)
         val summary = repository.observeItemSummaries().first().single()
         assertEquals(Verdict.STOCK_UP, summary.verdict)
+    }
+
+    @Test
+    fun preferredAndAlternateDraftsStayIsolatedAcrossEditsSharesRestartConfirmAndDiscard() = runTest(testDispatcher) {
+        // C6.1 & C6.2 / R4：首选有未确认草稿时，切到备用输入价格并重启、各自确认或放弃、以及向一边分享新图均互不影响
+        val item = repository.createItem(
+            name = "888",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+
+        // 首选收到可疑多金额分享（19 元 3层 100抽 24包）
+        viewModel.handleShare(
+            SharePayload.Text(
+                rawText = "维达抽纸 3层 100抽 24包\n¥19.00\n¥32.00",
+                link = "https://example.com/pref",
+                storeHint = "拼多多",
+            )
+        )
+        viewModel.selectShareTargetItem(item.id, useAlternate = false)
+        advanceUntilIdle()
+
+        // 切到备用只输入价格 5 元
+        viewModel.switchProductSlot(useAlternate = true)
+        viewModel.saveQuoteDraft(
+            itemId = item.id,
+            useAlternate = true,
+            priceFen = 500L,
+            priceSuspicious = false,
+            spec = Spec(),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+        advanceUntilIdle()
+
+        // 切回首选：首选草稿完整还在
+        viewModel.switchProductSlot(useAlternate = false)
+        val prefBeforeKill = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altBeforeKill = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(1900L, prefBeforeKill.pendingDraft?.priceFen)
+        assertEquals(Spec(layers = 3, pulls = 100, packs = 24), prefBeforeKill.pendingDraft?.spec)
+        assertTrue(prefBeforeKill.pendingDraft?.priceSuspicious == true)
+        assertEquals(500L, altBeforeKill.pendingDraft?.priceFen)
+
+        // C6.2：模拟杀掉 App 再打开（重建 ViewModel，复用同一数据库），两份草稿都在
+        val relaunchedVm = MainViewModel(app, repository, ocrEngine = null)
+        val prefAfterKill = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfterKill = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(1900L, prefAfterKill.pendingDraft?.priceFen)
+        assertEquals(Spec(layers = 3, pulls = 100, packs = 24), prefAfterKill.pendingDraft?.spec)
+        assertEquals(500L, altAfterKill.pendingDraft?.priceFen)
+
+        // 分享一张新的可疑截图到首选：只替换首选草稿，备用的 5 元草稿不动
+        relaunchedVm.handleShare(
+            SharePayload.Text(
+                rawText = "维达抽纸 3层 100抽 24包\n¥18.00\n¥29.00",
+                link = null,
+                storeHint = "拼多多",
+            )
+        )
+        relaunchedVm.selectShareTargetItem(item.id, useAlternate = false)
+        advanceUntilIdle()
+        assertEquals(1800L, repository.observeItemDetail(item.id, useAlternate = false).first()!!.pendingDraft?.priceFen)
+        assertEquals(500L, repository.observeItemDetail(item.id, useAlternate = true).first()!!.pendingDraft?.priceFen)
+
+        // 分享一张干净截图到首选自动确认：只清首选草稿并落首选正式报价，备用草稿仍保留
+        relaunchedVm.handleShare(
+            SharePayload.Text(
+                rawText = "维达抽纸 3层 100抽 24包\n实付 ¥19.00",
+                link = null,
+                storeHint = "京东",
+            )
+        )
+        relaunchedVm.selectShareTargetItem(item.id, useAlternate = false)
+        advanceUntilIdle()
+        val prefAfterCleanShare = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfterCleanShare = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertNull(prefAfterCleanShare.pendingDraft)
+        assertEquals(1900L, prefAfterCleanShare.latestQuote?.priceFen)
+        assertEquals(500L, altAfterCleanShare.pendingDraft?.priceFen)
+
+        // 再次编辑首选进入草稿，然后只放弃首选：备用草稿仍保留
+        relaunchedVm.saveQuoteDraft(
+            itemId = item.id,
+            useAlternate = false,
+            priceFen = 1900L,
+            priceSuspicious = false,
+            spec = Spec(layers = 3, pulls = 100, packs = 12),
+            suspiciousSpecFields = emptyMap(),
+            store = "京东",
+            link = null,
+            screenshotPath = null,
+        )
+        advanceUntilIdle()
+        relaunchedVm.discardDraft(item.id, useAlternate = false)
+        advanceUntilIdle()
+        val prefAfterDiscard = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfterPrefDiscard = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertNull(prefAfterDiscard.pendingDraft)
+        assertEquals(24, prefAfterDiscard.latestQuote?.spec?.packs)
+        assertEquals(500L, altAfterPrefDiscard.pendingDraft?.priceFen)
+
+        // 补齐备用规格并确认备用：备用生效，首选报价不动
+        relaunchedVm.confirmDraft(
+            itemId = item.id,
+            useAlternate = true,
+            priceFen = 2400L,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = null,
+            screenshotPath = null,
+        )
+        advanceUntilIdle()
+        val prefFinal = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altFinal = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertNull(prefFinal.pendingDraft)
+        assertNull(altFinal.pendingDraft)
+        assertEquals(1900L, prefFinal.latestQuote?.priceFen)
+        assertEquals(2400L, altFinal.latestQuote?.priceFen)
+        assertEquals(false, repository.observeItemSummaries().first().single().hasPendingDraft)
     }
 }

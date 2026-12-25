@@ -105,11 +105,11 @@ class MainViewModel internal constructor(
     private var focusCounter = 0
     private val draftMutex = Mutex()
     private val draftSeqCounter = AtomicLong(0L)
-    private val latestDraftSeq = ConcurrentHashMap<String, Long>()
+    private val latestDraftSeq = ConcurrentHashMap<Pair<String, Boolean>, Long>()
 
-    private fun nextDraftSeq(itemId: String): Long {
+    private fun nextDraftSeq(itemId: String, useAlternate: Boolean): Long {
         val seq = draftSeqCounter.incrementAndGet()
-        latestDraftSeq[itemId] = seq
+        latestDraftSeq[itemId to useAlternate] = seq
         return seq
     }
 
@@ -233,16 +233,16 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun selectShareTargetItem(itemId: String) {
+    fun selectShareTargetItem(itemId: String, useAlternate: Boolean = false) {
         val pending = _uiState.value.pendingShare ?: return
         if (pending.isRecognizing) return
-        nextDraftSeq(itemId)
+        nextDraftSeq(itemId, useAlternate)
         viewModelScope.launch {
             var linkOnlyShare = false
             var targetExists = false
             draftMutex.withLock {
                 val item = repository.getItem(itemId) ?: return@withLock
-                val product = repository.ensureProductForSlot(itemId, useAlternate = false) ?: return@withLock
+                val product = repository.ensureProductForSlot(itemId, useAlternate = useAlternate) ?: return@withLock
                 targetExists = true
                 val existingQuote = repository.getLatestQuote(itemId, product.id)
                 val parsed = pending.parsed ?: ParsedQuote(price = null, spec = emptyMap(), link = pending.link)
@@ -269,7 +269,7 @@ class MainViewModel internal constructor(
                         )
                     }
                     isAutoConfirmable(parsed, item.basis) -> {
-                        repository.discardDraft(itemId)
+                        repository.discardDraft(itemId, product.id)
                         repository.saveQuote(
                             itemId = itemId,
                             productId = product.id,
@@ -301,12 +301,12 @@ class MainViewModel internal constructor(
             }
             if (!targetExists) return@launch
             focusCounter += 1
-            detailRequest.value = itemId to false
+            detailRequest.value = itemId to useAlternate
             _uiState.update {
                 it.copy(
                     screen = AppScreen.ItemDetail(
                         itemId = itemId,
-                        useAlternate = false,
+                        useAlternate = useAlternate,
                         focusToken = focusCounter,
                     ),
                     pendingShare = null,
@@ -366,8 +366,12 @@ class MainViewModel internal constructor(
     }
 
     fun deleteItem(itemId: String) {
+        nextDraftSeq(itemId, false)
+        nextDraftSeq(itemId, true)
         viewModelScope.launch {
-            repository.deleteItem(itemId)
+            draftMutex.withLock {
+                repository.deleteItem(itemId)
+            }
             detailRequest.value = null
             _uiState.update { it.copy(screen = AppScreen.ItemList) }
             showToast("已删除")
@@ -385,10 +389,10 @@ class MainViewModel internal constructor(
         link: String?,
         screenshotPath: String?,
     ) {
-        val seq = nextDraftSeq(itemId)
+        val seq = nextDraftSeq(itemId, useAlternate)
         viewModelScope.launch {
             draftMutex.withLock {
-                if (latestDraftSeq[itemId] != seq) return@withLock
+                if (latestDraftSeq[itemId to useAlternate] != seq) return@withLock
                 val product = repository.ensureProductForSlot(itemId, useAlternate) ?: return@withLock
                 repository.upsertDraftForEdit(
                     itemId = itemId,
@@ -414,7 +418,7 @@ class MainViewModel internal constructor(
         link: String?,
         screenshotPath: String?,
     ) {
-        nextDraftSeq(itemId)
+        nextDraftSeq(itemId, useAlternate)
         viewModelScope.launch {
             draftMutex.withLock {
                 val item = repository.getItem(itemId) ?: return@withLock
@@ -433,11 +437,11 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun discardDraft(itemId: String) {
-        nextDraftSeq(itemId)
+    fun discardDraft(itemId: String, useAlternate: Boolean) {
+        nextDraftSeq(itemId, useAlternate)
         viewModelScope.launch {
             draftMutex.withLock {
-                repository.discardDraft(itemId)
+                repository.discardDraftForSlot(itemId, useAlternate)
             }
             showToast("已放弃草稿")
         }

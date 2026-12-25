@@ -279,6 +279,7 @@ class RoomPersistenceTest {
         // 用户确认草稿后，才正式写入 quotes 并清掉草稿
         val promoted = repository.promoteDraft(
             itemId = item.id,
+            productId = productId,
             priceFen = 858L,
             spec = Spec(layers = 3, pulls = 100, packs = 24),
             store = "拼多多",
@@ -336,6 +337,7 @@ class RoomPersistenceTest {
         // 未完成时仅改草稿，不写 0 元报价
         repository.updateDraft(
             itemId = item.id,
+            productId = productId,
             priceFen = 1990L,
             priceSuspicious = false,
             spec = Spec(layers = 3),
@@ -349,7 +351,7 @@ class RoomPersistenceTest {
         assertEquals(1990L, updatedDraft?.priceFen)
 
         // 放弃草稿：删除草稿，不写任何 Quote，旧报价仍是最新且主图未被覆盖
-        repository.discardDraft(item.id)
+        repository.discardDraft(item.id, productId)
 
         val quotesAfterDiscard = db.quoteDao().observeByItem(item.id).first()
         assertEquals(1, quotesAfterDiscard.size)
@@ -488,6 +490,7 @@ class RoomPersistenceTest {
         // 仅改过价格时，包数依然可疑，仍保留为草稿不生成正式报价
         repository.updateDraft(
             itemId = item.id,
+            productId = productId,
             priceFen = 1511L,
             priceSuspicious = false,
             spec = Spec(pieces = 80, packs = 5),
@@ -504,6 +507,7 @@ class RoomPersistenceTest {
         // 用户确认全部可疑字段后，才写入正式 Quote 并清掉草稿
         val promoted = repository.promoteDraft(
             itemId = item.id,
+            productId = productId,
             priceFen = 1511L,
             spec = Spec(pieces = 80, packs = 5),
             store = "拼多多",
@@ -673,7 +677,7 @@ class RoomPersistenceTest {
             link = confirmed.link,
             screenshotPath = "/tmp/qf.png",
         )
-        repository.discardDraft(item.id)
+        repository.discardDraft(item.id, productId)
         val detailAfterDiscard = repository.observeItemDetail(item.id).first()
         assertNull(detailAfterDiscard?.pendingDraft)
         assertEquals(12, detailAfterDiscard?.latestQuote?.spec?.packs)
@@ -718,5 +722,114 @@ class RoomPersistenceTest {
         assertNull(prefDetail?.pendingDraft)
         assertEquals(12, altDetail?.pendingDraft?.spec?.packs)
         assertEquals(24, altDetail?.latestQuote?.spec?.packs)
+    }
+
+    @Test
+    fun preferredAndAlternateDraftsCoexistAndConfirmOrDiscardIndependently() = runTest {
+        val item = repository.createItem(
+            name = "888",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val pref = repository.ensureProductForSlot(item.id, useAlternate = false)!!
+        val alt = repository.ensureProductForSlot(item.id, useAlternate = true)!!
+
+        // 首选先存带截图的待确认草稿
+        repository.saveDraft(
+            itemId = item.id,
+            productId = pref.id,
+            priceFen = 1900L,
+            priceSuspicious = true,
+            priceSuspiciousReason = "有多个金额，请确认单品实付",
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            suspiciousSpecFields = emptyMap(),
+            store = "拼多多",
+            link = "https://example.com/pref",
+            screenshotPath = "/tmp/pref-shot.jpg",
+            thumbnailPath = "/tmp/pref-thumb.jpg",
+        )
+
+        // 切到备用输入价格 5 元
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = alt.id,
+            priceFen = 500L,
+            priceSuspicious = false,
+            spec = Spec(),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+
+        // 两边草稿同时存在且互不覆盖
+        val prefDetail1 = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altDetail1 = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(1900L, prefDetail1.pendingDraft?.priceFen)
+        assertEquals(Spec(layers = 3, pulls = 100, packs = 24), prefDetail1.pendingDraft?.spec)
+        assertEquals("/tmp/pref-shot.jpg", prefDetail1.pendingDraft?.screenshotPath)
+        assertEquals(500L, altDetail1.pendingDraft?.priceFen)
+        assertEquals(Spec(), altDetail1.pendingDraft?.spec)
+
+        // 放弃备用草稿：首选草稿完整还在
+        repository.discardDraftForSlot(item.id, useAlternate = true)
+        val prefAfterAltDiscard = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfterAltDiscard = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(1900L, prefAfterAltDiscard.pendingDraft?.priceFen)
+        assertEquals("/tmp/pref-shot.jpg", prefAfterAltDiscard.pendingDraft?.screenshotPath)
+        assertNull(altAfterAltDiscard.pendingDraft)
+
+        // 再在备用填完整草稿，然后先确认首选：备用的草稿仍保留
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = alt.id,
+            priceFen = 2400L,
+            priceSuspicious = false,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            suspiciousSpecFields = emptyMap(),
+            store = "京东",
+            link = null,
+            screenshotPath = null,
+        )
+        val confirmedPref = repository.confirmEditDraft(
+            itemId = item.id,
+            productId = pref.id,
+            priceFen = 1900L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = "https://example.com/pref",
+            screenshotPath = "/tmp/pref-shot.jpg",
+        )
+        assertNotNull(confirmedPref)
+
+        val prefAfterConfirm = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfterPrefConfirm = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertNull(prefAfterConfirm.pendingDraft)
+        assertEquals(1900L, prefAfterConfirm.latestQuote?.priceFen)
+        assertEquals(2400L, altAfterPrefConfirm.pendingDraft?.priceFen)
+        assertTrue(repository.observeItemSummaries().first().single().hasPendingDraft)
+
+        // 再确认备用：两边草稿清空，各自正式报价独立保留
+        val confirmedAlt = repository.confirmEditDraft(
+            itemId = item.id,
+            productId = alt.id,
+            priceFen = 2400L,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = null,
+        )
+        assertNotNull(confirmedAlt)
+
+        val prefFinal = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altFinal = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertNull(prefFinal.pendingDraft)
+        assertNull(altFinal.pendingDraft)
+        assertEquals(1900L, prefFinal.latestQuote?.priceFen)
+        assertEquals(2400L, altFinal.latestQuote?.priceFen)
+        assertFalse(repository.observeItemSummaries().first().single().hasPendingDraft)
     }
 }
