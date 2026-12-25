@@ -578,4 +578,145 @@ class RoomPersistenceTest {
         assertEquals(1149L, altDetail.latestQuote?.priceFen)
         assertNull(altDetail.pendingDraft)
     }
+
+    @Test
+    fun editingConfirmedQuoteCreatesDraftWithoutMutatingFormalQuoteUntilConfirmed() = runTest {
+        val item = repository.createItem(
+            name = "清风抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val productId = item.preferredProductId!!
+        val formal = repository.saveQuote(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 760L,
+            spec = Spec(layers = 4, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = "https://mobile.yangkeduo.com/goods.html?goods_id=1",
+            screenshotPath = "/tmp/qf.png",
+            croppedProductImagePath = "/tmp/qf-thumb.png",
+        )
+
+        // R2：改动已确认报价的包数（24 -> 2）进入草稿态，不改动正式 Quote
+        val firstEdit = repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 760L,
+            priceSuspicious = false,
+            spec = Spec(layers = 4, pulls = 100, packs = 2),
+            suspiciousSpecFields = emptyMap(),
+            store = formal.store,
+            link = formal.link,
+            screenshotPath = "/tmp/qf.png",
+        )
+
+        val quotesDuringEdit = db.quoteDao().observeByItem(item.id).first()
+        assertEquals(1, quotesDuringEdit.size)
+        assertEquals(24, quotesDuringEdit.single().spec.packs)
+
+        val summaryDuringEdit = repository.observeItemSummaries().first().single()
+        assertTrue(summaryDuringEdit.hasPendingDraft)
+        assertEquals(24, summaryDuringEdit.latestQuote?.spec?.packs)
+        assertEquals(Verdict.STOCK_UP, summaryDuringEdit.verdict)
+
+        // 续改草稿（2 -> 12）保持同一草稿时间与元数据，仍不写入 quotes
+        val secondEdit = repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 760L,
+            priceSuspicious = false,
+            spec = Spec(layers = 4, pulls = 100, packs = 12),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+        assertEquals(firstEdit.createdAt, secondEdit.createdAt)
+        assertEquals("拼多多", secondEdit.store)
+        assertEquals("/tmp/qf.png", secondEdit.screenshotPath)
+        assertEquals(1, db.quoteDao().observeByItem(item.id).first().size)
+
+        // 点「确认」后正式生效，保留商店/链接/截图并清除草稿
+        val confirmed = repository.confirmEditDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 760L,
+            spec = Spec(layers = 4, pulls = 100, packs = 12),
+            store = "拼多多",
+            link = formal.link,
+            screenshotPath = "/tmp/qf.png",
+        )
+        assertNotNull(confirmed)
+        assertEquals(12, confirmed.spec.packs)
+
+        val detailAfter = repository.observeItemDetail(item.id).first()
+        assertNotNull(detailAfter)
+        assertNull(detailAfter.pendingDraft)
+        assertEquals(12, detailAfter.latestQuote?.spec?.packs)
+        assertEquals("拼多多", detailAfter.latestQuote?.store)
+        assertEquals(formal.link, detailAfter.latestQuote?.link)
+        assertEquals("/tmp/qf.png", detailAfter.screenshotPath)
+
+        // 再次编辑并放弃：正式报价保持 12 包不变
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = productId,
+            priceFen = null,
+            priceSuspicious = false,
+            spec = Spec(layers = 4, pulls = 100, packs = null),
+            suspiciousSpecFields = emptyMap(),
+            store = confirmed.store,
+            link = confirmed.link,
+            screenshotPath = "/tmp/qf.png",
+        )
+        repository.discardDraft(item.id)
+        val detailAfterDiscard = repository.observeItemDetail(item.id).first()
+        assertNull(detailAfterDiscard?.pendingDraft)
+        assertEquals(12, detailAfterDiscard?.latestQuote?.spec?.packs)
+        assertEquals(760L, detailAfterDiscard?.latestQuote?.priceFen)
+    }
+
+    @Test
+    fun alternateSlotEditDraftStaysIsolatedFromPreferredSlot() = runTest {
+        val item = repository.createItem(
+            name = "维达抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val alt = repository.ensureProductForSlot(item.id, useAlternate = true)!!
+        repository.saveQuote(
+            itemId = item.id,
+            productId = alt.id,
+            priceFen = 2400L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = null,
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = alt.id,
+            priceFen = 2400L,
+            priceSuspicious = false,
+            spec = Spec(layers = 3, pulls = 100, packs = 12),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+
+        val prefDetail = repository.observeItemDetail(item.id, useAlternate = false).first()
+        val altDetail = repository.observeItemDetail(item.id, useAlternate = true).first()
+        assertNull(prefDetail?.pendingDraft)
+        assertEquals(12, altDetail?.pendingDraft?.spec?.packs)
+        assertEquals(24, altDetail?.latestQuote?.spec?.packs)
+    }
 }

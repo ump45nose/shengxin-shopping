@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,6 +50,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -62,6 +65,7 @@ import app.shengxin.core.CompareBasis
 import app.shengxin.core.Evidence
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.Quote
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
@@ -69,6 +73,7 @@ import app.shengxin.core.Verdict
 import app.shengxin.core.unitPrice
 import app.shengxin.core.verdict
 import app.shengxin.shopping.data.ItemDetailData
+import app.shengxin.shopping.data.QuoteDraft
 import app.shengxin.shopping.ui.components.PaperAlertBanner
 import app.shengxin.shopping.ui.components.PaperButton
 import app.shengxin.shopping.ui.components.PaperIconButton
@@ -94,6 +99,8 @@ import java.math.BigDecimal
 import java.time.Instant
 import kotlin.math.roundToInt
 
+private const val NO_QUOTE_SENTINEL = "__NO_QUOTE__"
+
 @Composable
 fun ItemDetailScreen(
     detail: ItemDetailData,
@@ -105,40 +112,33 @@ fun ItemDetailScreen(
     onDeleteItem: () -> Unit,
     onCopyLink: (String) -> Unit,
     onOpenLink: (String) -> Unit,
-    onUpdateDraft: (
+    onSaveQuoteDraft: (
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
         suspiciousSpecFields: Map<SpecField, String>,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
     ) -> Unit,
     onConfirmDraft: (
         priceFen: Long,
         spec: Spec,
         store: String?,
         link: String?,
-    ) -> Unit,
-    onDiscardDraft: () -> Unit,
-    onSaveQuoteEdit: (
-        existingQuoteId: String?,
-        priceFen: Long,
-        spec: Spec,
-        store: String?,
-        link: String?,
         screenshotPath: String?,
     ) -> Unit,
+    onDiscardDraft: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val item = detail.item
     val useAlternate = detail.useAlternate
     val formalQuote = detail.latestQuote
     val activeDraft = detail.pendingDraft
-    val draftTimestamp = activeDraft?.createdAt?.toEpochMilli() ?: 0L
-    val stateKey = "${item.id}_${useAlternate}_${draftTimestamp}_${focusToken}"
-
-    var activeQuoteId by remember(stateKey) { mutableStateOf(formalQuote?.id) }
+    val baseKey = "${item.id}_${useAlternate}_${focusToken}"
 
     val initialSpec = activeDraft?.spec ?: formalQuote?.spec
-    var priceText by remember(stateKey) {
+    var priceText by remember(baseKey) {
         val initial = when {
             activeDraft != null -> activeDraft.priceFen?.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
             formalQuote != null && formalQuote.priceFen > 0L -> formatFenToYuan(formalQuote.priceFen)
@@ -146,54 +146,161 @@ fun ItemDetailScreen(
         }
         mutableStateOf(initial)
     }
-    var layersText by remember(stateKey) { mutableStateOf(initialSpec?.layers?.toString().orEmpty()) }
-    var pullsText by remember(stateKey) { mutableStateOf(initialSpec?.pulls?.toString().orEmpty()) }
-    var packsText by remember(stateKey) { mutableStateOf(initialSpec?.packs?.toString().orEmpty()) }
-    var packsPerUnitText by remember(stateKey) { mutableStateOf(initialSpec?.packsPerUnit?.toString().orEmpty()) }
-    var quantityText by remember(stateKey) {
+    var layersText by remember(baseKey) { mutableStateOf(initialSpec?.layers?.toString().orEmpty()) }
+    var pullsText by remember(baseKey) { mutableStateOf(initialSpec?.pulls?.toString().orEmpty()) }
+    var packsText by remember(baseKey) { mutableStateOf(initialSpec?.packs?.toString().orEmpty()) }
+    var packsPerUnitText by remember(baseKey) { mutableStateOf(initialSpec?.packsPerUnit?.toString().orEmpty()) }
+    var quantityText by remember(baseKey) {
         mutableStateOf(
             initialSpec?.quantity?.takeIf {
                 it > 1 || SpecField.QUANTITY in activeDraft?.suspiciousSpecFields.orEmpty()
             }?.toString().orEmpty()
         )
     }
-    var lengthMmText by remember(stateKey) { mutableStateOf(initialSpec?.lengthMm?.toString().orEmpty()) }
-    var widthMmText by remember(stateKey) { mutableStateOf(initialSpec?.widthMm?.toString().orEmpty()) }
-    var gramsText by remember(stateKey) { mutableStateOf(initialSpec?.grams?.toString().orEmpty()) }
-    var mlText by remember(stateKey) { mutableStateOf(initialSpec?.milliliters?.toString().orEmpty()) }
-    var piecesText by remember(stateKey) { mutableStateOf(initialSpec?.pieces?.toString().orEmpty()) }
+    var lengthMmText by remember(baseKey) { mutableStateOf(initialSpec?.lengthMm?.toString().orEmpty()) }
+    var widthMmText by remember(baseKey) { mutableStateOf(initialSpec?.widthMm?.toString().orEmpty()) }
+    var gramsText by remember(baseKey) { mutableStateOf(initialSpec?.grams?.toString().orEmpty()) }
+    var mlText by remember(baseKey) { mutableStateOf(initialSpec?.milliliters?.toString().orEmpty()) }
+    var piecesText by remember(baseKey) { mutableStateOf(initialSpec?.pieces?.toString().orEmpty()) }
 
-    var priceSuspicious by remember(stateKey) {
+    var priceSuspicious by remember(baseKey) {
         mutableStateOf(activeDraft?.priceSuspicious == true)
     }
-    val priceSuspiciousReason = remember(stateKey) { activeDraft?.priceSuspiciousReason }
-    var suspiciousSpecs by remember(stateKey) {
+    var suspiciousSpecs by remember(baseKey) {
         mutableStateOf(activeDraft?.suspiciousSpecFields.orEmpty())
     }
-    var userEdited by remember(stateKey) { mutableStateOf(false) }
+    var editingDraftActive by remember(baseKey) { mutableStateOf(false) }
+    var discardingDraft by remember(baseKey) { mutableStateOf(false) }
+    var confirmingPrevQuoteId by remember(baseKey) { mutableStateOf<String?>(null) }
+    var lastAppliedDraftTs by remember(baseKey) { mutableStateOf(activeDraft?.createdAt?.toEpochMilli()) }
+    var lastAppliedQuoteId by remember(baseKey) { mutableStateOf(formalQuote?.id) }
+    val fallbackTime = remember(baseKey) { Instant.now() }
 
-    // 草稿确认写入新 Quote 时，local_quote_drafts 与 quotes 两个 Room Flow 可能先后触发；
-    // 当正式报价切换到新 id 且用户未手动输入时，同步表单字段到新正式报价。
-    LaunchedEffect(formalQuote?.id, activeDraft?.createdAt) {
-        if (activeDraft != null || formalQuote == null) return@LaunchedEffect
-        if (activeQuoteId != formalQuote.id) {
-            activeQuoteId = formalQuote.id
-            if (!userEdited) {
-                priceText = formalQuote.priceFen.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
-                layersText = formalQuote.spec.layers?.toString().orEmpty()
-                pullsText = formalQuote.spec.pulls?.toString().orEmpty()
-                packsText = formalQuote.spec.packs?.toString().orEmpty()
-                packsPerUnitText = formalQuote.spec.packsPerUnit?.toString().orEmpty()
-                quantityText = formalQuote.spec.quantity?.takeIf { it > 1 }?.toString().orEmpty()
-                lengthMmText = formalQuote.spec.lengthMm?.toString().orEmpty()
-                widthMmText = formalQuote.spec.widthMm?.toString().orEmpty()
-                gramsText = formalQuote.spec.grams?.toString().orEmpty()
-                mlText = formalQuote.spec.milliliters?.toString().orEmpty()
-                piecesText = formalQuote.spec.pieces?.toString().orEmpty()
-                priceSuspicious = false
-                suspiciousSpecs = emptyMap()
+    fun syncFieldsFromQuote(quote: Quote?) {
+        val spec = quote?.spec
+        priceText = quote?.priceFen?.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
+        layersText = spec?.layers?.toString().orEmpty()
+        pullsText = spec?.pulls?.toString().orEmpty()
+        packsText = spec?.packs?.toString().orEmpty()
+        packsPerUnitText = spec?.packsPerUnit?.toString().orEmpty()
+        quantityText = spec?.quantity?.takeIf { it > 1 }?.toString().orEmpty()
+        lengthMmText = spec?.lengthMm?.toString().orEmpty()
+        widthMmText = spec?.widthMm?.toString().orEmpty()
+        gramsText = spec?.grams?.toString().orEmpty()
+        mlText = spec?.milliliters?.toString().orEmpty()
+        piecesText = spec?.pieces?.toString().orEmpty()
+        priceSuspicious = false
+        suspiciousSpecs = emptyMap()
+    }
+
+    fun syncFieldsFromDraft(draft: QuoteDraft) {
+        val spec = draft.spec
+        priceText = draft.priceFen?.takeIf { it > 0L }?.let(::formatFenToYuan).orEmpty()
+        layersText = spec.layers?.toString().orEmpty()
+        pullsText = spec.pulls?.toString().orEmpty()
+        packsText = spec.packs?.toString().orEmpty()
+        packsPerUnitText = spec.packsPerUnit?.toString().orEmpty()
+        quantityText = spec.quantity?.takeIf {
+            it > 1 || SpecField.QUANTITY in draft.suspiciousSpecFields
+        }?.toString().orEmpty()
+        lengthMmText = spec.lengthMm?.toString().orEmpty()
+        widthMmText = spec.widthMm?.toString().orEmpty()
+        gramsText = spec.grams?.toString().orEmpty()
+        mlText = spec.milliliters?.toString().orEmpty()
+        piecesText = spec.pieces?.toString().orEmpty()
+        priceSuspicious = draft.priceSuspicious
+        suspiciousSpecs = draft.suspiciousSpecFields
+    }
+
+    LaunchedEffect(activeDraft?.createdAt, formalQuote?.id) {
+        if (discardingDraft && activeDraft == null) {
+            discardingDraft = false
+        }
+        val prevId = confirmingPrevQuoteId
+        if (prevId != null) {
+            val currentId = formalQuote?.id ?: NO_QUOTE_SENTINEL
+            if (activeDraft == null && currentId != prevId) {
+                confirmingPrevQuoteId = null
+                editingDraftActive = false
+                lastAppliedDraftTs = null
+                lastAppliedQuoteId = formalQuote?.id
+                syncFieldsFromQuote(formalQuote)
+            }
+            return@LaunchedEffect
+        }
+        if (!discardingDraft && activeDraft != null) {
+            val ts = activeDraft.createdAt.toEpochMilli()
+            if (ts != lastAppliedDraftTs) {
+                lastAppliedDraftTs = ts
+                if (!editingDraftActive) {
+                    syncFieldsFromDraft(activeDraft)
+                }
+            }
+        } else if (!discardingDraft && activeDraft == null && !editingDraftActive) {
+            if (formalQuote?.id != lastAppliedQuoteId) {
+                lastAppliedQuoteId = formalQuote?.id
+                syncFieldsFromQuote(formalQuote)
             }
         }
+    }
+
+    val effectiveDraft = if (discardingDraft) null else activeDraft
+    val hasPendingDraft = effectiveDraft != null || editingDraftActive || confirmingPrevQuoteId != null
+    val priceSuspiciousReason = if (priceSuspicious) effectiveDraft?.priceSuspiciousReason else null
+
+    fun commitFieldEdit(
+        nextPriceText: String = priceText,
+        nextLayersText: String = layersText,
+        nextPullsText: String = pullsText,
+        nextPacksText: String = packsText,
+        nextPacksPerUnitText: String = packsPerUnitText,
+        nextQuantityText: String = quantityText,
+        nextLengthMmText: String = lengthMmText,
+        nextWidthMmText: String = widthMmText,
+        nextGramsText: String = gramsText,
+        nextMlText: String = mlText,
+        nextPiecesText: String = piecesText,
+        nextPriceSuspicious: Boolean = priceSuspicious,
+        nextSuspiciousSpecs: Map<SpecField, String> = suspiciousSpecs,
+    ) {
+        priceText = nextPriceText
+        layersText = nextLayersText
+        pullsText = nextPullsText
+        packsText = nextPacksText
+        packsPerUnitText = nextPacksPerUnitText
+        quantityText = nextQuantityText
+        lengthMmText = nextLengthMmText
+        widthMmText = nextWidthMmText
+        gramsText = nextGramsText
+        mlText = nextMlText
+        piecesText = nextPiecesText
+        priceSuspicious = nextPriceSuspicious
+        suspiciousSpecs = nextSuspiciousSpecs
+
+        if (isQaMode) return
+        editingDraftActive = true
+        discardingDraft = false
+        val nextSpec = Spec(
+            layers = nextLayersText.toIntOrNull(),
+            pulls = nextPullsText.toIntOrNull(),
+            packs = nextPacksText.toIntOrNull(),
+            packsPerUnit = nextPacksPerUnitText.toIntOrNull(),
+            quantity = nextQuantityText.toIntOrNull(),
+            lengthMm = nextLengthMmText.toIntOrNull(),
+            widthMm = nextWidthMmText.toIntOrNull(),
+            grams = nextGramsText.toIntOrNull(),
+            milliliters = nextMlText.toIntOrNull(),
+            pieces = nextPiecesText.toIntOrNull(),
+        )
+        onSaveQuoteDraft(
+            parseYuanToFen(nextPriceText),
+            nextPriceSuspicious,
+            nextSpec,
+            nextSuspiciousSpecs,
+            effectiveDraft?.store ?: formalQuote?.store,
+            effectiveDraft?.link ?: formalQuote?.link,
+            effectiveDraft?.screenshotPath ?: detail.screenshotPath,
+        )
     }
 
     val currentSpec = remember(
@@ -223,15 +330,20 @@ fun ItemDetailScreen(
     val goodLine = detail.priceLines.goodLine
     val usual = detail.priceLines.usual
 
-    // 草稿尚未确认或未填完时，结论与单位价按上一条正式报价显示，不被未确认草稿覆盖
+    // R1：待确认草稿存在时大字不显示旧结论，改为「?」「¥—」并在下方灰字提示上次正式报价
     val formalOkPrice = formalQuote
         ?.takeIf { it.priceFen > 0L }
         ?.let { unitPrice(it.priceFen, it.spec, item.basis) as? UnitPriceResult.Ok }
         ?.value
-    val heroUnitPrice = if (activeDraft != null) formalOkPrice else okUnitPrice?.value
-    val heroVerdict = heroUnitPrice?.let { verdict(it, goodLine, usual) }
+    val heroState = resolveHeroDisplay(
+        hasPendingDraft = hasPendingDraft,
+        formalUnitPrice = formalOkPrice,
+        goodLine = goodLine,
+        usual = usual,
+        basis = item.basis,
+    )
 
-    val fromDraftOrEdit = activeDraft != null || userEdited
+    val fromDraftOrEdit = hasPendingDraft
     val showPriceError = (fromDraftOrEdit && !validPrice) || priceSuspicious
     val showBundleRow = packsPerUnitText.isNotEmpty() ||
         (quantityText.toIntOrNull() ?: 0) > 1 ||
@@ -240,12 +352,11 @@ fun ItemDetailScreen(
     val showBundlePerUnitError = suspiciousSpecs[SpecField.QUANTITY]?.contains("包数") == true &&
         packsPerUnitText.toIntOrNull() == null &&
         packsText.toIntOrNull() == null
-    val hasUnresolvedSuspicious = priceSuspicious || suspiciousSpecs.isNotEmpty()
 
-    val canConfirmDraft = activeDraft != null && validPrice && missingFields.isEmpty() && !showBundlePerUnitError
+    val canConfirmDraft = hasPendingDraft && validPrice && missingFields.isEmpty() && !showBundlePerUnitError
 
     val alertMessage = buildDetailAlertMessage(
-        hasDraft = activeDraft != null,
+        hasDraft = hasPendingDraft,
         showPriceMissing = fromDraftOrEdit && !validPrice,
         priceSuspicious = priceSuspicious,
         priceSuspiciousReason = priceSuspiciousReason,
@@ -253,48 +364,33 @@ fun ItemDetailScreen(
         suspiciousSpecs = suspiciousSpecs,
     )
 
-    val priceFocusRequester = remember(stateKey) { FocusRequester() }
-    LaunchedEffect(stateKey) {
-        if (!isQaMode && activeDraft != null && (!validPrice || priceSuspicious)) {
+    val priceFocusRequester = remember(baseKey) { FocusRequester() }
+    LaunchedEffect(baseKey, lastAppliedDraftTs) {
+        if (!isQaMode && !editingDraftActive && !discardingDraft &&
+            effectiveDraft != null && (!validPrice || effectiveDraft.priceSuspicious)
+        ) {
             delay(150)
             runCatching { priceFocusRequester.requestFocus() }
         }
     }
 
-    // 草稿仅在价格与规格齐全且没有任何未解决可疑项后升级为正式 Quote；否则仅更新本机草稿表
-    LaunchedEffect(userEdited, priceFen, currentSpec, priceSuspicious, suspiciousSpecs, draftTimestamp) {
-        if (isQaMode || !userEdited) return@LaunchedEffect
-        if (activeDraft != null) {
-            delay(250)
-            if (validPrice && missingFields.isEmpty() && !hasUnresolvedSuspicious && !showBundlePerUnitError) {
-                onConfirmDraft(priceFen!!, currentSpec, activeDraft.store, activeDraft.link)
-            } else {
-                onUpdateDraft(priceFen, priceSuspicious, currentSpec, suspiciousSpecs)
-            }
-        } else if (validPrice && missingFields.isEmpty()) {
-            delay(200)
-            onSaveQuoteEdit(
-                activeQuoteId ?: formalQuote?.id,
-                priceFen!!,
-                currentSpec,
-                formalQuote?.store,
-                formalQuote?.link,
-                detail.screenshotPath,
-            )
-        }
-    }
-
     var menuExpanded by remember { mutableStateOf(false) }
-    val activeScreenshotPath = activeDraft?.screenshotPath ?: detail.screenshotPath
+    var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val bottomClearance = if (bottomBarHeightPx > 0) {
+        with(density) { bottomBarHeightPx.toDp() } + 20.dp
+    } else {
+        112.dp
+    }
+    val activeScreenshotPath = effectiveDraft?.screenshotPath ?: detail.screenshotPath
     val shotBitmap = rememberLocalImageBitmap(activeScreenshotPath, maxDim = 360)
-    val link = activeDraft?.link ?: formalQuote?.link
+    val link = effectiveDraft?.link ?: formalQuote?.link
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(PaperTokens.Background)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .statusBarsPadding(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // 顶部工具栏
@@ -362,8 +458,9 @@ fun ItemDetailScreen(
             Column(
                 modifier = Modifier
                     .weight(1f)
+                    .imePadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 104.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 0.dp),
             ) {
                 // 商品头：64dp 主图 + 28sp 衬线名称
                 Row(
@@ -408,25 +505,35 @@ fun ItemDetailScreen(
                         actionLabel = if (!isQaMode && canConfirmDraft) "确认" else null,
                         onAction = if (!isQaMode && canConfirmDraft) {
                             {
+                                confirmingPrevQuoteId = formalQuote?.id ?: NO_QUOTE_SENTINEL
                                 priceSuspicious = false
                                 suspiciousSpecs = emptyMap()
                                 onConfirmDraft(
                                     priceFen!!,
                                     currentSpec,
-                                    activeDraft?.store,
-                                    activeDraft?.link,
+                                    effectiveDraft?.store ?: formalQuote?.store,
+                                    effectiveDraft?.link ?: formalQuote?.link,
+                                    effectiveDraft?.screenshotPath ?: detail.screenshotPath,
                                 )
                             }
                         } else null,
-                        secondaryActionLabel = if (!isQaMode && activeDraft != null) "放弃" else null,
-                        onSecondaryAction = if (!isQaMode && activeDraft != null) {
-                            onDiscardDraft
+                        secondaryActionLabel = if (!isQaMode && hasPendingDraft) "放弃" else null,
+                        onSecondaryAction = if (!isQaMode && hasPendingDraft) {
+                            {
+                                syncFieldsFromQuote(formalQuote)
+                                editingDraftActive = false
+                                confirmingPrevQuoteId = null
+                                discardingDraft = activeDraft != null
+                                lastAppliedDraftTs = null
+                                lastAppliedQuoteId = formalQuote?.id
+                                onDiscardDraft()
+                            }
                         } else null,
                         modifier = Modifier.padding(top = 20.dp),
                     )
                 }
 
-                // 主结论区 + 价尺（草稿未完成时按上一条正式报价显示）
+                // 主结论区 + 价尺（待确认草稿期间按 R1 显示「?」「¥—」及「上次」小字）
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -435,31 +542,43 @@ fun ItemDetailScreen(
                     if (goodLine == null) {
                         // C2.3：没设好价线时只显示单位价和「设好价线」，不出囤/买/等
                         NoGoodLineHero(
-                            unitPrice = heroUnitPrice,
+                            unitPrice = heroState.unitPrice,
                             unitSuffix = item.basis.unitSuffix(),
                             onSetGoodLine = onEditItem,
                         )
+                        heroState.previousQuoteLine?.let { previousLine ->
+                            PreviousQuoteHint(
+                                text = previousLine,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
                     } else {
                         VerdictHero(
-                            verdict = heroVerdict,
-                            unitPrice = heroUnitPrice,
+                            verdict = heroState.verdict,
+                            unitPrice = heroState.unitPrice,
                             priceSuspicious = false,
                             goodLine = goodLine,
                             unitSuffix = item.basis.unitSuffix(),
                         )
+                        heroState.previousQuoteLine?.let { previousLine ->
+                            PreviousQuoteHint(
+                                text = previousLine,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
                         PriceRuler(
-                            unitPrice = heroUnitPrice,
-                            verdict = heroVerdict,
+                            unitPrice = heroState.unitPrice,
+                            verdict = heroState.verdict,
                             goodLine = goodLine,
                             usual = usual,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 28.dp),
+                                .padding(top = if (heroState.previousQuoteLine != null) 18.dp else 28.dp),
                         )
                     }
                 }
 
-                // 「这次」可编辑报价区（草稿存在时编辑草稿，确认后升级为正式报价）
+                // 「这次」可编辑报价区（任意改动先落草稿，点确认后才写入正式报价）
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -470,7 +589,7 @@ fun ItemDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         PaperSectionHeader(icon = PcIconName.TAG, title = "这次")
-                        if (!isQaMode && activeDraft != null) {
+                        if (!isQaMode && hasPendingDraft) {
                             Box(
                                 modifier = Modifier
                                     .padding(bottom = 10.dp)
@@ -558,9 +677,10 @@ fun ItemDetailScreen(
                                 priceText = priceText,
                                 onPriceChange = {
                                     if (it != priceText) {
-                                        priceText = it
-                                        priceSuspicious = false
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextPriceText = it,
+                                            nextPriceSuspicious = false,
+                                        )
                                     }
                                 },
                                 priceError = showPriceError,
@@ -575,9 +695,10 @@ fun ItemDetailScreen(
                                 onLayersChange = {
                                     val next = digitsOnly(it)
                                     if (next != layersText) {
-                                        layersText = next
-                                        suspiciousSpecs = suspiciousSpecs - SpecField.LAYERS
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextLayersText = next,
+                                            nextSuspiciousSpecs = suspiciousSpecs - SpecField.LAYERS,
+                                        )
                                     }
                                 },
                                 layersError = layersError,
@@ -586,9 +707,10 @@ fun ItemDetailScreen(
                                 onPullsChange = {
                                     val next = digitsOnly(it)
                                     if (next != pullsText) {
-                                        pullsText = next
-                                        suspiciousSpecs = suspiciousSpecs - SpecField.PULLS
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextPullsText = next,
+                                            nextSuspiciousSpecs = suspiciousSpecs - SpecField.PULLS,
+                                        )
                                     }
                                 },
                                 pullsError = pullsError,
@@ -597,13 +719,14 @@ fun ItemDetailScreen(
                                 onPacksChange = {
                                     val next = digitsOnly(it)
                                     if (next != packsText) {
-                                        packsText = next
-                                        suspiciousSpecs = clearSpecSuspicious(
-                                            suspiciousSpecs,
-                                            SpecField.PACKS,
-                                            clearMissingPerUnit = next.isNotEmpty(),
+                                        commitFieldEdit(
+                                            nextPacksText = next,
+                                            nextSuspiciousSpecs = clearSpecSuspicious(
+                                                suspiciousSpecs,
+                                                SpecField.PACKS,
+                                                clearMissingPerUnit = next.isNotEmpty(),
+                                            ),
                                         )
-                                        userEdited = true
                                     }
                                 },
                                 packsError = packsError,
@@ -612,9 +735,10 @@ fun ItemDetailScreen(
                                 onGramsChange = {
                                     val next = digitsOnly(it)
                                     if (next != gramsText) {
-                                        gramsText = next
-                                        suspiciousSpecs = suspiciousSpecs - SpecField.GRAMS
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextGramsText = next,
+                                            nextSuspiciousSpecs = suspiciousSpecs - SpecField.GRAMS,
+                                        )
                                     }
                                 },
                                 gramsError = gramsError,
@@ -623,9 +747,10 @@ fun ItemDetailScreen(
                                 onMlChange = {
                                     val next = digitsOnly(it)
                                     if (next != mlText) {
-                                        mlText = next
-                                        suspiciousSpecs = suspiciousSpecs - SpecField.MILLILITERS
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextMlText = next,
+                                            nextSuspiciousSpecs = suspiciousSpecs - SpecField.MILLILITERS,
+                                        )
                                     }
                                 },
                                 mlError = mlError,
@@ -634,9 +759,10 @@ fun ItemDetailScreen(
                                 onPiecesChange = {
                                     val next = digitsOnly(it)
                                     if (next != piecesText) {
-                                        piecesText = next
-                                        suspiciousSpecs = suspiciousSpecs - SpecField.PIECES
-                                        userEdited = true
+                                        commitFieldEdit(
+                                            nextPiecesText = next,
+                                            nextSuspiciousSpecs = suspiciousSpecs - SpecField.PIECES,
+                                        )
                                     }
                                 },
                                 piecesError = piecesError,
@@ -654,9 +780,10 @@ fun ItemDetailScreen(
                                         onValueChange = {
                                             val next = digitsOnly(it)
                                             if (next != lengthMmText) {
-                                                lengthMmText = next
-                                                suspiciousSpecs = suspiciousSpecs - SpecField.LENGTH_MM
-                                                userEdited = true
+                                                commitFieldEdit(
+                                                    nextLengthMmText = next,
+                                                    nextSuspiciousSpecs = suspiciousSpecs - SpecField.LENGTH_MM,
+                                                )
                                             }
                                         },
                                         isError = lengthError,
@@ -671,9 +798,10 @@ fun ItemDetailScreen(
                                         onValueChange = {
                                             val next = digitsOnly(it)
                                             if (next != widthMmText) {
-                                                widthMmText = next
-                                                suspiciousSpecs = suspiciousSpecs - SpecField.WIDTH_MM
-                                                userEdited = true
+                                                commitFieldEdit(
+                                                    nextWidthMmText = next,
+                                                    nextSuspiciousSpecs = suspiciousSpecs - SpecField.WIDTH_MM,
+                                                )
                                             }
                                         },
                                         isError = widthError,
@@ -696,13 +824,14 @@ fun ItemDetailScreen(
                                         onValueChange = {
                                             val next = digitsOnly(it)
                                             if (next != packsPerUnitText) {
-                                                packsPerUnitText = next
-                                                suspiciousSpecs = clearSpecSuspicious(
-                                                    suspiciousSpecs,
-                                                    SpecField.PACKS_PER_UNIT,
-                                                    clearMissingPerUnit = next.isNotEmpty(),
+                                                commitFieldEdit(
+                                                    nextPacksPerUnitText = next,
+                                                    nextSuspiciousSpecs = clearSpecSuspicious(
+                                                        suspiciousSpecs,
+                                                        SpecField.PACKS_PER_UNIT,
+                                                        clearMissingPerUnit = next.isNotEmpty(),
+                                                    ),
                                                 )
-                                                userEdited = true
                                             }
                                         },
                                         isError = showBundlePerUnitError || packsPerUnitError,
@@ -720,9 +849,10 @@ fun ItemDetailScreen(
                                         onValueChange = {
                                             val next = digitsOnly(it)
                                             if (next != quantityText) {
-                                                quantityText = next
-                                                suspiciousSpecs = suspiciousSpecs - SpecField.QUANTITY
-                                                userEdited = true
+                                                commitFieldEdit(
+                                                    nextQuantityText = next,
+                                                    nextSuspiciousSpecs = suspiciousSpecs - SpecField.QUANTITY,
+                                                )
                                             }
                                         },
                                         placeholder = "1",
@@ -738,8 +868,8 @@ fun ItemDetailScreen(
                     }
 
                     // 商店标签 + 时间 + 总量行
-                    val displayTime = activeDraft?.createdAt ?: formalQuote?.quotedAt ?: Instant.now()
-                    val displayStore = activeDraft?.store ?: formalQuote?.store
+                    val displayTime = effectiveDraft?.createdAt ?: formalQuote?.quotedAt ?: fallbackTime
+                    val displayStore = effectiveDraft?.store ?: formalQuote?.store
                     val metaParts = buildList {
                         add(formatQuoteTime(displayTime))
                         if (okUnitPrice != null) {
@@ -774,62 +904,76 @@ fun ItemDetailScreen(
                     PaperSectionHeader(icon = PcIconName.CHECK, title = "证据")
                     EvidenceSectionList(evidence = detail.evidence)
                 }
+
+                // R3：底部留出悬浮操作栏 + 系统导航栏高度，保证最后一行可完整滚到栏上方
+                Spacer(
+                    modifier = Modifier
+                        .navigationBarsPadding()
+                        .height(bottomClearance),
+                )
             }
         }
 
         // 底部悬浮玻璃操作条（复制链接 + 去买）
-        Row(
+        Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(12.dp)
-                .shadow(
-                    elevation = 10.dp,
-                    shape = RoundedCornerShape(PaperTokens.RadiusXl),
-                    ambientColor = Color(0x18141413),
-                    spotColor = Color(0x18141413),
-                )
-                .clip(RoundedCornerShape(PaperTokens.RadiusXl))
-                .background(PaperTokens.Glass)
-                .border(1.dp, PaperTokens.GlassEdge, RoundedCornerShape(PaperTokens.RadiusXl))
-                .padding(8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .navigationBarsPadding()
+                .onSizeChanged { bottomBarHeightPx = it.height }
+                .padding(12.dp),
         ) {
-            PaperButton(
-                onClick = { link?.let(onCopyLink) },
-                primary = false,
-                enabled = link != null,
-                height = 48.dp,
-                horizontalPadding = 18.dp,
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(
+                        elevation = 10.dp,
+                        shape = RoundedCornerShape(PaperTokens.RadiusXl),
+                        ambientColor = Color(0x18141413),
+                        spotColor = Color(0x18141413),
+                    )
+                    .clip(RoundedCornerShape(PaperTokens.RadiusXl))
+                    .background(PaperTokens.Glass)
+                    .border(1.dp, PaperTokens.GlassEdge, RoundedCornerShape(PaperTokens.RadiusXl))
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "复制链接",
-                    fontFamily = PaperTokens.UiFont,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 14.sp,
-                    color = PaperTokens.Foreground,
-                )
-            }
-            PaperButton(
-                onClick = { link?.let(onOpenLink) },
-                primary = true,
-                enabled = link != null,
-                height = 48.dp,
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(
-                    text = "去买",
-                    fontFamily = PaperTokens.UiFont,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 15.sp,
-                    color = PaperTokens.PrimaryForeground,
-                )
-                PcIcon(
-                    name = PcIconName.EXTERNAL,
-                    size = 16.dp,
-                    tint = PaperTokens.PrimaryForeground,
-                )
+                PaperButton(
+                    onClick = { link?.let(onCopyLink) },
+                    primary = false,
+                    enabled = link != null,
+                    height = 48.dp,
+                    horizontalPadding = 18.dp,
+                ) {
+                    Text(
+                        text = "复制链接",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = PaperTokens.Foreground,
+                    )
+                }
+                PaperButton(
+                    onClick = { link?.let(onOpenLink) },
+                    primary = true,
+                    enabled = link != null,
+                    height = 48.dp,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "去买",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        color = PaperTokens.PrimaryForeground,
+                    )
+                    PcIcon(
+                        name = PcIconName.EXTERNAL,
+                        size = 16.dp,
+                        tint = PaperTokens.PrimaryForeground,
+                    )
+                }
             }
         }
     }
@@ -1491,6 +1635,62 @@ private fun EvidenceSectionList(evidence: List<Evidence>) {
     }
 }
 
+@Composable
+private fun PreviousQuoteHint(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        fontFamily = PaperTokens.UiFont,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        color = PaperTokens.MutedForeground,
+        maxLines = 1,
+        style = TextStyle(fontFeatureSettings = "tnum"),
+        modifier = modifier,
+    )
+}
+
+internal data class HeroDisplayState(
+    val unitPrice: BigDecimal?,
+    val verdict: Verdict?,
+    val previousQuoteLine: String?,
+)
+
+internal fun resolveHeroDisplay(
+    hasPendingDraft: Boolean,
+    formalUnitPrice: BigDecimal?,
+    goodLine: BigDecimal?,
+    usual: BigDecimal?,
+    basis: CompareBasis,
+): HeroDisplayState {
+    val formalVerdict = formalUnitPrice?.let { verdict(it, goodLine, usual) }
+    return if (hasPendingDraft) {
+        HeroDisplayState(
+            unitPrice = null,
+            verdict = null,
+            previousQuoteLine = formatPreviousQuoteLine(formalUnitPrice, formalVerdict, basis),
+        )
+    } else {
+        HeroDisplayState(
+            unitPrice = formalUnitPrice,
+            verdict = formalVerdict,
+            previousQuoteLine = null,
+        )
+    }
+}
+
+internal fun formatPreviousQuoteLine(
+    formalUnitPrice: BigDecimal?,
+    formalVerdict: Verdict?,
+    basis: CompareBasis,
+): String? {
+    if (formalUnitPrice == null) return null
+    val base = "上次 ¥${formatUnitPrice(formalUnitPrice)}${basis.unitSuffix()}"
+    return if (formalVerdict != null) "$base · ${formalVerdict.label()}" else base
+}
+
 internal fun buildDetailAlertMessage(
     hasDraft: Boolean,
     showPriceMissing: Boolean,
@@ -1522,7 +1722,7 @@ internal fun buildDetailAlertMessage(
     }
 
     if (headlineParts.isEmpty()) {
-        return if (hasDraft) "新报价待确认" else null
+        return if (hasDraft) "报价待确认" else null
     }
 
     if (missingNames.isEmpty() && activeSuspicious.size == 1) {

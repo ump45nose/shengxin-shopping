@@ -197,7 +197,11 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
             if (detail == null) return@combine null
             val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
             val draft = draftEntity?.toDomain()?.takeIf {
-                !detail.useAlternate && (detail.activeProduct == null || it.productId == detail.activeProduct.id)
+                when {
+                    detail.activeProduct != null -> it.productId == detail.activeProduct.id
+                    !detail.useAlternate -> true
+                    else -> false
+                }
             }
             detail.copy(
                 screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
@@ -444,8 +448,75 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
         return updated
     }
 
+    suspend fun upsertDraftForEdit(
+        itemId: String,
+        productId: String,
+        priceFen: Long?,
+        priceSuspicious: Boolean,
+        spec: Spec,
+        suspiciousSpecFields: Map<SpecField, String>,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
+    ): QuoteDraft {
+        val existing = db.localQuoteDraftDao().getByItem(itemId)?.toDomain()
+            ?.takeIf { it.productId == productId }
+        val draft = if (existing != null) {
+            existing.copy(
+                priceFen = priceFen?.takeIf { it > 0L },
+                priceSuspicious = priceSuspicious,
+                priceSuspiciousReason = if (priceSuspicious) existing.priceSuspiciousReason else null,
+                spec = spec,
+                suspiciousSpecFields = suspiciousSpecFields,
+            )
+        } else {
+            QuoteDraft(
+                itemId = itemId,
+                productId = productId,
+                priceFen = priceFen?.takeIf { it > 0L },
+                priceSuspicious = priceSuspicious,
+                priceSuspiciousReason = null,
+                spec = spec,
+                suspiciousSpecFields = suspiciousSpecFields,
+                store = store?.takeIf { it.isNotBlank() },
+                link = link?.takeIf { it.isNotBlank() },
+                screenshotPath = screenshotPath,
+                thumbnailPath = null,
+                createdAt = Instant.now().truncatedTo(ChronoUnit.MILLIS),
+            )
+        }
+        db.localQuoteDraftDao().upsert(draft.toEntity())
+        return draft
+    }
+
     suspend fun discardDraft(itemId: String) {
         db.localQuoteDraftDao().deleteByItem(itemId)
+    }
+
+    suspend fun confirmEditDraft(
+        itemId: String,
+        productId: String,
+        priceFen: Long,
+        spec: Spec,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
+        updatedBy: String = LOCAL_NICKNAME,
+    ): Quote? {
+        if (priceFen <= 0L) return null
+        val draft = db.localQuoteDraftDao().getByItem(itemId)?.toDomain()
+            ?.takeIf { it.productId == productId }
+        return persistConfirmedQuote(
+            itemId = itemId,
+            productId = draft?.productId ?: productId,
+            priceFen = priceFen,
+            spec = spec,
+            store = store?.takeIf { it.isNotBlank() } ?: draft?.store,
+            link = link?.takeIf { it.isNotBlank() } ?: draft?.link,
+            screenshotPath = draft?.screenshotPath ?: screenshotPath,
+            thumbnailPath = draft?.thumbnailPath,
+            updatedBy = updatedBy,
+        )
     }
 
     suspend fun promoteDraft(
@@ -458,33 +529,66 @@ class ShengxinRepository(private val db: ShengxinDatabase) {
     ): Quote? {
         if (priceFen <= 0L) return null
         val draft = db.localQuoteDraftDao().getByItem(itemId)?.toDomain() ?: return null
-        val existingQuote = db.quoteDao().getLatestByItemAndProduct(itemId, draft.productId)?.toCore()
-        val now = Instant.now()
+        return persistConfirmedQuote(
+            itemId = itemId,
+            productId = draft.productId,
+            priceFen = priceFen,
+            spec = spec,
+            store = store?.takeIf { it.isNotBlank() } ?: draft.store,
+            link = link?.takeIf { it.isNotBlank() } ?: draft.link,
+            screenshotPath = draft.screenshotPath,
+            thumbnailPath = draft.thumbnailPath,
+            updatedBy = updatedBy,
+        )
+    }
+
+    private suspend fun persistConfirmedQuote(
+        itemId: String,
+        productId: String,
+        priceFen: Long,
+        spec: Spec,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
+        thumbnailPath: String?,
+        updatedBy: String,
+    ): Quote {
+        val existingQuote = db.quoteDao().getLatestByItemAndProduct(itemId, productId)?.toCore()
+        val baseNow = Instant.now()
+        val now = if (existingQuote != null) {
+            maxOf(
+                baseNow,
+                existingQuote.quotedAt.plusMillis(1),
+                existingQuote.clientModifiedAt.plusMillis(1),
+            )
+        } else {
+            baseNow
+        }
         val quote = Quote(
             familyId = LOCAL_FAMILY_ID,
             clientModifiedAt = now,
             serverSeq = null,
             updatedBy = updatedBy,
             itemId = itemId,
-            productId = draft.productId,
+            productId = productId,
             priceFen = priceFen.coerceAtLeast(0L),
             spec = spec,
-            store = store?.takeIf { it.isNotBlank() } ?: draft.store,
-            link = link?.takeIf { it.isNotBlank() } ?: draft.link ?: existingQuote?.link,
+            store = store?.takeIf { it.isNotBlank() },
+            link = link?.takeIf { it.isNotBlank() } ?: existingQuote?.link,
             quotedAt = now,
             recordedBy = updatedBy,
         )
         db.withTransaction {
             db.quoteDao().upsert(quote.toEntity())
-            if (draft.screenshotPath != null) {
-                db.localQuoteMediaDao().upsert(LocalQuoteMediaEntity(quote.id, draft.screenshotPath))
+            if (screenshotPath != null) {
+                db.localQuoteMediaDao().upsert(LocalQuoteMediaEntity(quote.id, screenshotPath))
             }
-            if (draft.thumbnailPath != null) {
-                val product = db.productDao().getById(draft.productId)?.toCore()
+            if (thumbnailPath != null) {
+                val product = db.productDao().getById(productId)?.toCore()
                 if (product != null && product.image == null) {
                     db.productDao().upsert(
                         product.copy(
-                            image = draft.thumbnailPath,
+                            image = thumbnailPath,
                             clientModifiedAt = now,
                             updatedBy = updatedBy,
                         ).toEntity()

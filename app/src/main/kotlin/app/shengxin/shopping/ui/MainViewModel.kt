@@ -17,6 +17,7 @@ import app.shengxin.shopping.ShengxinApp
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.extractSuspiciousSpecFields
 import app.shengxin.shopping.data.isAutoConfirmable
 import app.shengxin.shopping.share.OcrEngine
@@ -34,7 +35,11 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.math.BigDecimal
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface AppScreen {
     data object ItemList : AppScreen
@@ -71,10 +76,16 @@ data class AppUiState(
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application as ShengxinApp
-    private val repository = app.repository
-    private val ocrEngine = OcrEngine(application)
+class MainViewModel internal constructor(
+    application: Application,
+    private val repository: ShengxinRepository,
+    private val ocrEngine: OcrEngine?,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(
+        application = application,
+        repository = (application as ShengxinApp).repository,
+        ocrEngine = OcrEngine(application),
+    )
 
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
@@ -92,6 +103,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private var focusCounter = 0
+    private val draftMutex = Mutex()
+    private val draftSeqCounter = AtomicLong(0L)
+    private val latestDraftSeq = ConcurrentHashMap<String, Long>()
+
+    private fun nextDraftSeq(itemId: String): Long {
+        val seq = draftSeqCounter.incrementAndGet()
+        latestDraftSeq[itemId] = seq
+        return seq
+    }
 
     fun openList() {
         detailRequest.value = null
@@ -170,8 +190,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val ocrLines = runCatching { ocrEngine.recognizeFile(imported.screenshotPath) }
-                .getOrElse { emptyList() }
+            val ocrLines = ocrEngine?.let { engine ->
+                runCatching { engine.recognizeFile(imported.screenshotPath) }.getOrElse { emptyList() }
+            }.orEmpty()
             val parsed = parseScreenshot(ocrLines)
             val mergedLink = extraLink ?: parsed.link
             val fullText = ocrLines.joinToString(" ") { it.text }
@@ -215,63 +236,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectShareTargetItem(itemId: String) {
         val pending = _uiState.value.pendingShare ?: return
         if (pending.isRecognizing) return
+        nextDraftSeq(itemId)
         viewModelScope.launch {
-            val item = repository.getItem(itemId) ?: return@launch
-            val product = repository.ensureProductForSlot(itemId, useAlternate = false) ?: return@launch
-            val existingQuote = repository.getLatestQuote(itemId, product.id)
-            val parsed = pending.parsed ?: ParsedQuote(price = null, spec = emptyMap(), link = pending.link)
-            val incomingLink = pending.link ?: parsed.link
-            val linkOnlyShare = pending.screenshotPath == null &&
-                incomingLink != null &&
-                parsed.price == null &&
-                parsed.spec.isEmpty() &&
-                existingQuote != null &&
-                existingQuote.priceFen > 0L
+            var linkOnlyShare = false
+            var targetExists = false
+            draftMutex.withLock {
+                val item = repository.getItem(itemId) ?: return@withLock
+                val product = repository.ensureProductForSlot(itemId, useAlternate = false) ?: return@withLock
+                targetExists = true
+                val existingQuote = repository.getLatestQuote(itemId, product.id)
+                val parsed = pending.parsed ?: ParsedQuote(price = null, spec = emptyMap(), link = pending.link)
+                val incomingLink = pending.link ?: parsed.link
+                linkOnlyShare = pending.screenshotPath == null &&
+                    incomingLink != null &&
+                    parsed.price == null &&
+                    parsed.spec.isEmpty() &&
+                    existingQuote != null &&
+                    existingQuote.priceFen > 0L
 
-            when {
-                linkOnlyShare -> {
-                    repository.saveQuote(
-                        itemId = itemId,
-                        productId = product.id,
-                        priceFen = existingQuote!!.priceFen,
-                        spec = existingQuote.spec,
-                        store = pending.storeHint ?: existingQuote.store,
-                        link = incomingLink,
-                        screenshotPath = null,
-                        croppedProductImagePath = null,
-                        existingQuoteId = existingQuote.id,
-                    )
-                }
-                isAutoConfirmable(parsed, item.basis) -> {
-                    repository.discardDraft(itemId)
-                    repository.saveQuote(
-                        itemId = itemId,
-                        productId = product.id,
-                        priceFen = parsed.price!!.value,
-                        spec = Spec.from(parsed.spec),
-                        store = pending.storeHint,
-                        link = incomingLink ?: existingQuote?.link,
-                        screenshotPath = pending.screenshotPath,
-                        croppedProductImagePath = pending.thumbnailPath,
-                    )
-                }
-                else -> {
-                    // 未齐全或存在任意可疑字段时只写本机草稿表，不写入同步报价表
-                    repository.saveDraft(
-                        itemId = itemId,
-                        productId = product.id,
-                        priceFen = parsed.price?.value,
-                        priceSuspicious = parsed.price?.suspicious == true,
-                        priceSuspiciousReason = parsed.price?.reason,
-                        spec = Spec.from(parsed.spec),
-                        suspiciousSpecFields = extractSuspiciousSpecFields(parsed, item.basis),
-                        store = pending.storeHint,
-                        link = incomingLink,
-                        screenshotPath = pending.screenshotPath,
-                        thumbnailPath = pending.thumbnailPath,
-                    )
+                when {
+                    linkOnlyShare -> {
+                        repository.saveQuote(
+                            itemId = itemId,
+                            productId = product.id,
+                            priceFen = existingQuote!!.priceFen,
+                            spec = existingQuote.spec,
+                            store = pending.storeHint ?: existingQuote.store,
+                            link = incomingLink,
+                            screenshotPath = null,
+                            croppedProductImagePath = null,
+                            existingQuoteId = existingQuote.id,
+                        )
+                    }
+                    isAutoConfirmable(parsed, item.basis) -> {
+                        repository.discardDraft(itemId)
+                        repository.saveQuote(
+                            itemId = itemId,
+                            productId = product.id,
+                            priceFen = parsed.price!!.value,
+                            spec = Spec.from(parsed.spec),
+                            store = pending.storeHint,
+                            link = incomingLink ?: existingQuote?.link,
+                            screenshotPath = pending.screenshotPath,
+                            croppedProductImagePath = pending.thumbnailPath,
+                        )
+                    }
+                    else -> {
+                        // 未齐全或存在任意可疑字段时只写本机草稿表，不写入同步报价表
+                        repository.saveDraft(
+                            itemId = itemId,
+                            productId = product.id,
+                            priceFen = parsed.price?.value,
+                            priceSuspicious = parsed.price?.suspicious == true,
+                            priceSuspiciousReason = parsed.price?.reason,
+                            spec = Spec.from(parsed.spec),
+                            suspiciousSpecFields = extractSuspiciousSpecFields(parsed, item.basis),
+                            store = pending.storeHint,
+                            link = incomingLink,
+                            screenshotPath = pending.screenshotPath,
+                            thumbnailPath = pending.thumbnailPath,
+                        )
+                    }
                 }
             }
+            if (!targetExists) return@launch
             focusCounter += 1
             detailRequest.value = itemId to false
             _uiState.update {
@@ -346,85 +374,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateDraft(
+    fun saveQuoteDraft(
         itemId: String,
+        useAlternate: Boolean,
         priceFen: Long?,
         priceSuspicious: Boolean,
         spec: Spec,
         suspiciousSpecFields: Map<SpecField, String>,
+        store: String?,
+        link: String?,
+        screenshotPath: String?,
     ) {
+        val seq = nextDraftSeq(itemId)
         viewModelScope.launch {
-            repository.updateDraft(
-                itemId = itemId,
-                priceFen = priceFen,
-                priceSuspicious = priceSuspicious,
-                spec = spec,
-                suspiciousSpecFields = suspiciousSpecFields,
-            )
+            draftMutex.withLock {
+                if (latestDraftSeq[itemId] != seq) return@withLock
+                val product = repository.ensureProductForSlot(itemId, useAlternate) ?: return@withLock
+                repository.upsertDraftForEdit(
+                    itemId = itemId,
+                    productId = product.id,
+                    priceFen = priceFen,
+                    priceSuspicious = priceSuspicious,
+                    spec = spec,
+                    suspiciousSpecFields = suspiciousSpecFields,
+                    store = store,
+                    link = link,
+                    screenshotPath = screenshotPath,
+                )
+            }
         }
     }
 
     fun confirmDraft(
         itemId: String,
-        priceFen: Long,
-        spec: Spec,
-        store: String?,
-        link: String?,
-    ) {
-        viewModelScope.launch {
-            val item = repository.getItem(itemId) ?: return@launch
-            if (priceFen <= 0L || unitPrice(priceFen, spec, item.basis) !is UnitPriceResult.Ok) return@launch
-            repository.promoteDraft(
-                itemId = itemId,
-                priceFen = priceFen,
-                spec = spec,
-                store = store,
-                link = link,
-            )
-        }
-    }
-
-    fun discardDraft(itemId: String) {
-        viewModelScope.launch {
-            repository.discardDraft(itemId)
-            focusCounter += 1
-            _uiState.update { state ->
-                val current = state.screen as? AppScreen.ItemDetail
-                if (current != null && current.itemId == itemId) {
-                    state.copy(screen = current.copy(focusToken = focusCounter))
-                } else {
-                    state
-                }
-            }
-            showToast("已放弃草稿")
-        }
-    }
-
-    fun saveQuoteEdit(
-        itemId: String,
         useAlternate: Boolean,
-        existingQuoteId: String?,
         priceFen: Long,
         spec: Spec,
         store: String?,
         link: String?,
         screenshotPath: String?,
     ) {
+        nextDraftSeq(itemId)
         viewModelScope.launch {
-            val item = repository.getItem(itemId) ?: return@launch
-            if (priceFen <= 0L || unitPrice(priceFen, spec, item.basis) !is UnitPriceResult.Ok) return@launch
-            val product = repository.ensureProductForSlot(itemId, useAlternate) ?: return@launch
-            repository.saveQuote(
-                itemId = itemId,
-                productId = product.id,
-                priceFen = priceFen,
-                spec = spec,
-                store = store,
-                link = link,
-                screenshotPath = screenshotPath,
-                croppedProductImagePath = null,
-                existingQuoteId = existingQuoteId,
-            )
+            draftMutex.withLock {
+                val item = repository.getItem(itemId) ?: return@withLock
+                if (priceFen <= 0L || unitPrice(priceFen, spec, item.basis) !is UnitPriceResult.Ok) return@withLock
+                val product = repository.ensureProductForSlot(itemId, useAlternate) ?: return@withLock
+                repository.confirmEditDraft(
+                    itemId = itemId,
+                    productId = product.id,
+                    priceFen = priceFen,
+                    spec = spec,
+                    store = store,
+                    link = link,
+                    screenshotPath = screenshotPath,
+                )
+            }
+        }
+    }
+
+    fun discardDraft(itemId: String) {
+        nextDraftSeq(itemId)
+        viewModelScope.launch {
+            draftMutex.withLock {
+                repository.discardDraft(itemId)
+            }
+            showToast("已放弃草稿")
         }
     }
 

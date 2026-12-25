@@ -182,30 +182,23 @@ private fun ShengxinRoot(
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = onCopyLink,
                         onOpenLink = onOpenLink,
-                        onUpdateDraft = { fen, suspicious, spec, suspiciousSpecs ->
-                            viewModel.updateDraft(
+                        onSaveQuoteDraft = { fen, suspicious, spec, suspiciousSpecs, store, link, shotPath ->
+                            viewModel.saveQuoteDraft(
                                 itemId = currentDetail.item.id,
+                                useAlternate = currentDetail.useAlternate,
                                 priceFen = fen,
                                 priceSuspicious = suspicious,
                                 spec = spec,
                                 suspiciousSpecFields = suspiciousSpecs,
-                            )
-                        },
-                        onConfirmDraft = { fen, spec, store, link ->
-                            viewModel.confirmDraft(
-                                itemId = currentDetail.item.id,
-                                priceFen = fen,
-                                spec = spec,
                                 store = store,
                                 link = link,
+                                screenshotPath = shotPath,
                             )
                         },
-                        onDiscardDraft = { viewModel.discardDraft(currentDetail.item.id) },
-                        onSaveQuoteEdit = { quoteId, fen, spec, store, link, shotPath ->
-                            viewModel.saveQuoteEdit(
+                        onConfirmDraft = { fen, spec, store, link, shotPath ->
+                            viewModel.confirmDraft(
                                 itemId = currentDetail.item.id,
                                 useAlternate = currentDetail.useAlternate,
-                                existingQuoteId = quoteId,
                                 priceFen = fen,
                                 spec = spec,
                                 store = store,
@@ -213,6 +206,7 @@ private fun ShengxinRoot(
                                 screenshotPath = shotPath,
                             )
                         },
+                        onDiscardDraft = { viewModel.discardDraft(currentDetail.item.id) },
                     )
                 }
             }
@@ -239,10 +233,9 @@ private fun ShengxinRoot(
                             onDeleteItem = {},
                             onCopyLink = onCopyLink,
                             onOpenLink = onOpenLink,
-                            onUpdateDraft = { _, _, _, _ -> },
-                            onConfirmDraft = { _, _, _, _ -> },
+                            onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
+                            onConfirmDraft = { _, _, _, _, _ -> },
                             onDiscardDraft = {},
-                            onSaveQuoteEdit = { _, _, _, _, _, _ -> },
                         )
                     }
                     QaScreenRoute.U3_MANUAL -> {
@@ -257,10 +250,9 @@ private fun ShengxinRoot(
                             onDeleteItem = {},
                             onCopyLink = onCopyLink,
                             onOpenLink = onOpenLink,
-                            onUpdateDraft = { _, _, _, _ -> },
-                            onConfirmDraft = { _, _, _, _ -> },
+                            onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
+                            onConfirmDraft = { _, _, _, _, _ -> },
                             onDiscardDraft = {},
-                            onSaveQuoteEdit = { _, _, _, _, _, _ -> },
                         )
                     }
                 }
