@@ -1,5 +1,6 @@
 package app.shengxin.shopping.ui.screens
 
+import android.content.ClipboardManager
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -48,6 +49,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -67,6 +69,7 @@ import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.evidenceTypesFor
 import app.shengxin.core.officialQueryUrl
 import app.shengxin.shopping.data.ItemDetailData
+import app.shengxin.shopping.data.LocalEvidenceOpen
 import app.shengxin.shopping.data.computeEvidenceSummary
 import app.shengxin.shopping.ui.components.PaperAlertBanner
 import app.shengxin.shopping.ui.components.PaperButton
@@ -76,8 +79,8 @@ import app.shengxin.shopping.ui.components.ProductThumbnail
 import app.shengxin.shopping.ui.components.rememberLocalImageBitmap
 import app.shengxin.shopping.ui.extractUrlHost
 import app.shengxin.shopping.ui.formatCardSpecSummary
-import app.shengxin.shopping.ui.formatMonthDay
 import app.shengxin.shopping.ui.formatTimeHm
+import app.shengxin.shopping.ui.formatVerifiedEvidenceBadge
 import app.shengxin.shopping.ui.label
 import app.shengxin.shopping.ui.theme.PaperTokens
 import app.shengxin.shopping.ui.theme.PcIcon
@@ -90,6 +93,7 @@ data class EvidenceVerifyUiState(
     val draftPackagingPaths: List<String> = emptyList(),
     val draftThumbnailPath: String? = null,
     val draftEvidence: List<Evidence> = emptyList(),
+    val draftLocalOpens: Map<String, LocalEvidenceOpen> = emptyMap(),
     val isRecognizingPackaging: Boolean = false,
     val ocrError: String? = null,
     val aiLoadingTypes: Set<String> = emptySet(),
@@ -115,7 +119,7 @@ fun EvidenceVerifyScreen(
     onPickPackagingPhoto: () -> Unit,
     onCheckOfficial: (entry: Evidence, officialUrl: String, copyText: String?) -> Unit,
     onOpenSourceLink: (String) -> Unit,
-    onMarkVerified: (type: String) -> Unit,
+    onMarkVerified: (type: String, excerpt: String) -> Unit,
     onMarkMismatch: (type: String) -> Unit,
     onEditNumber: (type: String, number: String?) -> Unit,
     onTriggerAiLookup: () -> Unit,
@@ -166,7 +170,9 @@ fun EvidenceVerifyScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var showPhotoSourceDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<Evidence?>(null) }
+    var confirmingVerified by remember { mutableStateOf<Pair<Evidence, LocalEvidenceOpen>?>(null) }
     var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+    val localOpens = if (isNewMode) uiState.draftLocalOpens else detail!!.localEvidenceOpens
     val density = LocalDensity.current
     val bottomClearance = if (bottomBarHeightPx > 0) {
         with(density) { bottomBarHeightPx.toDp() } + 18.dp
@@ -502,9 +508,10 @@ fun EvidenceVerifyScreen(
 
                     checklist.forEachIndexed { idx, entry ->
                         val isLoadingThis = entry.type in uiState.aiLoadingTypes
+                        val localOpen = localOpens[entry.type]
                         EvidenceChecklistRow(
                             entry = entry,
-                            productDisplayName = productTitle,
+                            localOpen = localOpen,
                             isAiLoading = isLoadingThis,
                             isLast = idx == checklist.lastIndex,
                             onEditNumber = { editingEntry = entry },
@@ -518,7 +525,9 @@ fun EvidenceVerifyScreen(
                                 }
                             },
                             onOpenSourceLink = onOpenSourceLink,
-                            onMarkVerified = { onMarkVerified(entry.type) },
+                            onRequestMarkVerified = { open ->
+                                confirmingVerified = entry to open
+                            },
                             onMarkMismatch = { onMarkMismatch(entry.type) },
                         )
                     }
@@ -714,6 +723,18 @@ fun EvidenceVerifyScreen(
             },
         )
     }
+
+    confirmingVerified?.let { (entry, localOpen) ->
+        ConfirmEvidenceVerifiedDialog(
+            entry = entry,
+            openedUrl = localOpen.openedUrl,
+            onDismiss = { confirmingVerified = null },
+            onConfirm = { excerpt ->
+                confirmingVerified = null
+                onMarkVerified(entry.type, excerpt)
+            },
+        )
+    }
 }
 
 private fun buildOrderedChecklist(category: Category, existing: List<Evidence>): List<Evidence> {
@@ -820,22 +841,25 @@ private fun PackagingPhotoTile(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EvidenceChecklistRow(
     entry: Evidence,
-    productDisplayName: String,
+    localOpen: LocalEvidenceOpen?,
     isAiLoading: Boolean,
     isLast: Boolean,
     onEditNumber: () -> Unit,
     onCheckOfficial: () -> Unit,
     onOpenSourceLink: (String) -> Unit,
-    onMarkVerified: () -> Unit,
+    onRequestMarkVerified: (LocalEvidenceOpen) -> Unit,
     onMarkMismatch: () -> Unit,
 ) {
-    // 只有已打开过官方页且尚未标已核的条目才展示「一致 / 不一致」（界面层硬挡）
+    // R3：只有本机当前账号打开过该条官方页（且编号未变）时才展示「一致 / 不一致」
+    val currentNumber = entry.number?.trim()?.takeIf { it.isNotEmpty() }
+    val validLocalOpen = localOpen?.takeIf { it.openedNumber == currentNumber }
     val canConfirmOfficial = !isAiLoading &&
         entry.status != EvidenceStatus.VERIFIED &&
-        entry.officialOpenedAt != null
+        validLocalOpen != null
 
     val rowBackground = if (canConfirmOfficial) {
         PaperTokens.Secondary.copy(alpha = 0.45f)
@@ -858,7 +882,9 @@ private fun EvidenceChecklistRow(
                 EvidenceStatus.PENDING -> PcIconName.CLOCK to PaperTokens.Info
                 EvidenceStatus.UNKNOWN -> PcIconName.WARNING to PaperTokens.Warning
             }
-            val officialLink = entry.sourceLink ?: officialQueryUrl(entry.type, entry.number)
+            val officialLink = validLocalOpen?.openedUrl?.takeIf { it.isNotBlank() }
+                ?: entry.sourceLink
+                ?: officialQueryUrl(entry.type, entry.number)
             val displayHost = extractUrlHost(officialLink) ?: "官方查询页"
 
             Column(
@@ -907,7 +933,7 @@ private fun EvidenceChecklistRow(
                         }
 
                         // 编号 + 来源 + 状态行
-                        if (!entry.number.isNullOrBlank()) {
+                        if (currentNumber != null) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(PaperTokens.RadiusSm))
@@ -917,14 +943,16 @@ private fun EvidenceChecklistRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    text = entry.number!!,
+                                    text = currentNumber,
                                     fontFamily = PaperTokens.UiFont,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 14.sp,
                                     color = PaperTokens.Foreground,
                                     style = TextStyle(fontFeatureSettings = "tnum"),
                                 )
-                                SourceChip(source = entry.source)
+                                if (entry.status != EvidenceStatus.VERIFIED) {
+                                    SourceChip(source = entry.source)
+                                }
                                 if (entry.status == EvidenceStatus.PENDING) {
                                     Text(
                                         text = "待核",
@@ -947,12 +975,12 @@ private fun EvidenceChecklistRow(
                                     contentDescription = "编辑编号",
                                 )
                             }
-                            if (entry.status == EvidenceStatus.UNKNOWN && entry.notes == "与官方不符") {
+                            if (entry.status != EvidenceStatus.VERIFIED && !entry.notes.isNullOrBlank()) {
                                 Text(
-                                    text = "与官方不符",
+                                    text = entry.notes!!,
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 12.sp,
-                                    color = PaperTokens.Destructive,
+                                    color = if (entry.notes == "与官方不符") PaperTokens.Destructive else PaperTokens.Warning,
                                 )
                             }
                         } else {
@@ -969,12 +997,12 @@ private fun EvidenceChecklistRow(
                                 if (entry.status == EvidenceStatus.PENDING) {
                                     SourceChip(source = entry.source)
                                 }
-                                if (entry.notes == "与官方不符") {
+                                if (entry.status != EvidenceStatus.VERIFIED && !entry.notes.isNullOrBlank()) {
                                     Text(
-                                        text = "· 与官方不符",
+                                        text = "· ${entry.notes}",
                                         fontFamily = PaperTokens.UiFont,
                                         fontSize = 12.sp,
-                                        color = PaperTokens.Destructive,
+                                        color = if (entry.notes == "与官方不符") PaperTokens.Destructive else PaperTokens.Warning,
                                     )
                                 }
                                 if (entry.status != EvidenceStatus.VERIFIED) {
@@ -1006,8 +1034,8 @@ private fun EvidenceChecklistRow(
                             )
                         }
 
-                        // 已打开官方页时间行（对齐 U5-verify Row 3）
-                        if (canConfirmOfficial && entry.officialOpenedAt != null) {
+                        // 已打开官方页时间行（本机当前人打开后展示）
+                        if (canConfirmOfficial && validLocalOpen != null) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(PaperTokens.RadiusSm))
@@ -1017,7 +1045,7 @@ private fun EvidenceChecklistRow(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "$displayHost · 已打开 ${formatTimeHm(entry.officialOpenedAt!!.toEpochMilli())}",
+                                    text = "$displayHost · 已打开 ${formatTimeHm(validLocalOpen.openedAt.toEpochMilli())}",
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 12.sp,
                                     color = PaperTokens.MutedForeground,
@@ -1031,13 +1059,31 @@ private fun EvidenceChecklistRow(
                             }
                         }
 
-                        // 已核来源链接 + 核对人与日期（对齐 U5-verify Row 4）
+                        // R2：已核条目显示「<来源> · 已核 <核对人> · <日期>」+ 官方来源链接
                         if (entry.status == EvidenceStatus.VERIFIED) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
+                            FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(top = 2.dp),
                             ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    val srcIcon = when (entry.source) {
+                                        EvidenceSource.AI -> PcIconName.SPARK
+                                        EvidenceSource.PACKAGING -> PcIconName.IMAGE
+                                        EvidenceSource.PRESET -> PcIconName.STACK
+                                    }
+                                    PcIcon(name = srcIcon, size = 12.dp, tint = PaperTokens.MutedForeground)
+                                    Text(
+                                        text = formatVerifiedEvidenceBadge(entry.source, entry.checkedBy, entry.checkedOn),
+                                        fontFamily = PaperTokens.UiFont,
+                                        fontSize = 12.sp,
+                                        color = PaperTokens.MutedForeground,
+                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                    )
+                                }
                                 if (officialLink != null) {
                                     Row(
                                         modifier = Modifier
@@ -1060,24 +1106,11 @@ private fun EvidenceChecklistRow(
                                         )
                                     }
                                 }
-                                val reviewer = buildList {
-                                    entry.checkedBy?.takeIf { it.isNotBlank() }?.let(::add)
-                                    entry.checkedOn?.let { add(formatMonthDay(it)) }
-                                }.joinToString(" · ")
-                                if (reviewer.isNotEmpty()) {
-                                    Text(
-                                        text = reviewer,
-                                        fontFamily = PaperTokens.UiFont,
-                                        fontSize = 12.sp,
-                                        color = PaperTokens.MutedForeground,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
-                                    )
-                                }
                             }
                         }
                     }
 
-                    // 未打开官方页且未标已核时显示「核对 ↗」按钮（对齐 U5-verify Row 1 & Row 2）
+                    // 未打开官方页且未标已核时显示「核对 ↗」按钮
                     if (entry.status != EvidenceStatus.VERIFIED && !canConfirmOfficial && officialLink != null) {
                         PaperButton(
                             onClick = onCheckOfficial,
@@ -1101,45 +1134,59 @@ private fun EvidenceChecklistRow(
                     }
                 }
 
-                // 打开官方页返回后出现「✓ 一致」和「不一致」（对齐 U5-verify Row 3）
-                if (canConfirmOfficial) {
-                    Row(
+                // 打开官方页返回后出现「✓ 一致」和「不一致」
+                if (canConfirmOfficial && validLocalOpen != null) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 30.dp, top = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        PaperButton(
-                            onClick = onMarkVerified,
-                            primary = false,
-                            height = 42.dp,
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            PcIcon(name = PcIconName.CHECK, size = 15.dp, tint = PaperTokens.Foreground)
-                            Text(
-                                text = "一致",
-                                fontFamily = PaperTokens.UiFont,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp,
-                                color = PaperTokens.Foreground,
-                            )
+                            PaperButton(
+                                onClick = { onRequestMarkVerified(validLocalOpen) },
+                                primary = false,
+                                enabled = currentNumber != null,
+                                height = 42.dp,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                PcIcon(name = PcIconName.CHECK, size = 15.dp, tint = PaperTokens.Foreground)
+                                Text(
+                                    text = "一致",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                                    .background(PaperTokens.Background)
+                                    .border(1.dp, PaperTokens.Border, RoundedCornerShape(PaperTokens.RadiusMd))
+                                    .clickable(role = Role.Button, onClick = onMarkMismatch),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "不一致",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            }
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(PaperTokens.RadiusMd))
-                                .background(PaperTokens.Background)
-                                .border(1.dp, PaperTokens.Border, RoundedCornerShape(PaperTokens.RadiusMd))
-                                .clickable(role = Role.Button, onClick = onMarkMismatch),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                        if (currentNumber == null) {
                             Text(
-                                text = "不一致",
+                                text = "请先点「手填」补充编号，再确认一致",
                                 fontFamily = PaperTokens.UiFont,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp,
-                                color = PaperTokens.Foreground,
+                                fontSize = 12.sp,
+                                color = PaperTokens.MutedForeground,
                             )
                         }
                     }
@@ -1343,6 +1390,154 @@ private fun EditEvidenceNumberDialog(
                 }
                 PaperButton(
                     onClick = { onSave(text.trim().takeIf { it.isNotEmpty() }) },
+                    primary = true,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "保存",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = PaperTokens.PrimaryForeground,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmEvidenceVerifiedDialog(
+    entry: Evidence,
+    openedUrl: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var excerptText by remember(entry.id, entry.type) { mutableStateOf("") }
+    var excerptError by remember { mutableStateOf<String?>(null) }
+    var clipboardHint by remember { mutableStateOf<String?>(null) }
+    val displayHost = extractUrlHost(openedUrl) ?: openedUrl
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(PaperTokens.RadiusXl))
+                .background(PaperTokens.Background)
+                .border(1.dp, PaperTokens.Border, RoundedCornerShape(PaperTokens.RadiusXl))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "确认一致",
+                fontFamily = PaperTokens.DisplayFont,
+                fontSize = 22.sp,
+                color = PaperTokens.Foreground,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "${entry.type} · ${entry.number.orEmpty()}",
+                    fontFamily = PaperTokens.UiFont,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                    color = PaperTokens.Foreground,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
+                Text(
+                    text = "来源链接：$displayHost",
+                    fontFamily = PaperTokens.UiFont,
+                    fontSize = 12.sp,
+                    color = PaperTokens.MutedForeground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            PaperLabeledInput(
+                label = "官方页上和编号对应的原文（粘贴或照抄一句）",
+                value = excerptText,
+                onValueChange = {
+                    excerptText = it
+                    if (excerptError != null) excerptError = null
+                    if (clipboardHint != null) clipboardHint = null
+                },
+                placeholder = "粘贴或照抄一句官方原文",
+                isError = excerptError != null,
+                errorText = excerptError,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PaperButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        val pasted = clipboard?.primaryClip
+                            ?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.coerceToText(context)
+                            ?.toString()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        if (pasted != null) {
+                            excerptText = pasted
+                            excerptError = null
+                            clipboardHint = null
+                        } else {
+                            clipboardHint = "剪贴板里没有文字"
+                        }
+                    },
+                    primary = false,
+                    height = 36.dp,
+                    horizontalPadding = 12.dp,
+                ) {
+                    PcIcon(name = PcIconName.COPY, size = 14.dp, tint = PaperTokens.Foreground)
+                    Text(
+                        text = "从剪贴板粘贴",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        color = PaperTokens.Foreground,
+                    )
+                }
+                if (clipboardHint != null) {
+                    Text(
+                        text = clipboardHint!!,
+                        fontFamily = PaperTokens.UiFont,
+                        fontSize = 12.sp,
+                        color = PaperTokens.MutedForeground,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PaperButton(
+                    onClick = onDismiss,
+                    primary = false,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "取消",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = PaperTokens.Foreground,
+                    )
+                }
+                PaperButton(
+                    onClick = {
+                        val clean = excerptText.trim()
+                        if (clean.isEmpty()) {
+                            excerptError = "请填写官方页上和编号对应的原文"
+                        } else {
+                            onConfirm(clean)
+                        }
+                    },
                     primary = true,
                     height = 44.dp,
                     modifier = Modifier.weight(1f),

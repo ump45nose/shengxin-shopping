@@ -31,7 +31,7 @@ class EvidenceSeedTest {
             for (entry in card.evidence) {
                 require(entry.status != EvidenceStatus.PENDING)
                 if (entry.status == EvidenceStatus.VERIFIED) {
-                    validateVerifiedSeed(entry.excerpt, entry.sourceLink, entry.checkedOn)
+                    validateVerifiedSeed(entry.number, entry.excerpt, entry.sourceLink, entry.checkedOn)
                 }
             }
         }
@@ -42,14 +42,18 @@ class EvidenceSeedTest {
         "evidence":[{"type":"抽检·召回","status":"UNKNOWN"}]},
         {"id":"sample-b","category":"LAUNDRY","brand":"乙","name":"洗衣液","spec":{"grams":500},
         "stores":["山姆"],"brandIcon":"b.png","evidence":[{"type":"执行标准","status":"VERIFIED",
-        "excerpt":"执行标准原文","sourceLink":"https://example.org/std","checkedOn":"2026-12-25"},
-        {"type":"生产许可证","status":"UNKNOWN"},{"type":"抽检·召回","status":"UNKNOWN"}]}]}"""
+        "number":"QB/T 1224-2012","excerpt":"执行标准原文","sourceLink":"https://example.org/std","checkedOn":"2026-12-25"},
+        {"type":"生产许可证","status":"UNKNOWN"},{"type":"抽检·召回","status":"UNKNOWN"}]},
+        {"id":"sample-c","category":"APPLIANCE","brand":"丙","name":"电水壶","spec":{"pieces":1},
+        "stores":["京东"],"evidence":[{"type":"3C证书号","status":"VERIFIED",
+        "number":"2023010707123456","excerpt":"CCC 证书有效","sourceLink":"https://cx.cnca.cn/","checkedOn":"2026-12-25"},
+        {"type":"抽检·召回","status":"UNKNOWN"}]}]}"""
 
     @Test fun format() {
         validate(example)
         validate(example.replace("[\"京东\"]", "[]"))
         assertFailsWith<IllegalArgumentException> { validate(example.replace("京东", "待查")) }
-        for (value in listOf("执行标准原文", "https://example.org/std", "2026-12-25")) {
+        for (value in listOf("QB/T 1224-2012", "执行标准原文", "https://example.org/std", "2026-12-25")) {
             assertFailsWith<IllegalArgumentException> { validate(example.replace("\"$value\"", "null")) }
         }
         assertFailsWith<IllegalArgumentException> { validate(example.replace("VERIFIED", "PENDING")) }

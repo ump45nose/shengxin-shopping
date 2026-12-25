@@ -12,15 +12,18 @@ import app.shengxin.core.EvidenceNumber
 import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.INCOMPLETE_EVIDENCE_NOTE
 import app.shengxin.core.OcrLine
 import app.shengxin.core.Spec
 import app.shengxin.core.evidenceTypesFor
+import app.shengxin.core.officialQueryUrl
 import app.shengxin.shopping.data.EvidenceCardSeed
 import app.shengxin.shopping.data.EvidenceCardSeedPack
 import app.shengxin.shopping.data.EvidenceSeedEntry
 import app.shengxin.shopping.data.EvidenceSeedLoader
 import app.shengxin.shopping.data.LOCAL_FAMILY_ID
 import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.data.LocalProductMediaEntity
 import app.shengxin.shopping.data.ShengxinDatabase
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.productMediaRef
@@ -30,6 +33,7 @@ import app.shengxin.shopping.sync.FakeNetworkMonitor
 import app.shengxin.shopping.sync.FakeShengxinServer
 import app.shengxin.shopping.sync.InMemorySessionStore
 import app.shengxin.shopping.sync.ShengxinApiClient
+import app.shengxin.shopping.sync.SyncChangeDto
 import app.shengxin.shopping.sync.SyncManager
 import app.shengxin.shopping.sync.SyncTables
 import com.google.gson.JsonArray
@@ -245,6 +249,8 @@ class EvidenceFlowTest {
         assertEquals(EvidenceStatus.VERIFIED, stdEv.status)
         assertEquals("省心购物整理", stdEv.checkedBy)
         assertEquals(LocalDate.of(2026, 12, 25), stdEv.checkedOn)
+        assertNotNull(stdEv.officialOpenedAt)
+        assertEquals("GB/T 20808-2022", stdEv.number)
 
         // 所有生成的 Product / Item / Evidence 均已进入同步队列（3 items + 3 products + 12 evidence = 18）
         val outbox = repository.getAllOutbox()
@@ -335,13 +341,18 @@ class EvidenceFlowTest {
 
         // 3. 未打开官方页直接调用 markEvidenceVerified / markEvidenceMismatch 必须抛出异常
         assertFailsWith<IllegalArgumentException> {
-            repository.markEvidenceVerified(item.id, useAlternate = false, type = "执行标准")
+            repository.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "执行标准",
+                excerpt = "GB/T 20808-2022 现行",
+            )
         }
         assertFailsWith<IllegalArgumentException> {
             repository.markEvidenceMismatch(item.id, useAlternate = false, type = "卫生标准")
         }
 
-        // 4. 打开官方页后点「一致」-> 已核
+        // 4. 打开官方页后：不填原文不能保存；填原文后点「一致」-> 已核，来源保持 PACKAGING
         val openedAt = Instant.parse("2026-12-25T08:00:00Z")
         repository.recordOfficialPageOpened(
             itemId = item.id,
@@ -350,17 +361,55 @@ class EvidenceFlowTest {
             openedUrl = "https://openstd.samr.gov.cn/bzgk/gb/",
             openedAt = openedAt,
         )
+        assertFailsWith<IllegalArgumentException> {
+            repository.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "执行标准",
+                excerpt = "   ",
+                checkedBy = "小林",
+                checkedOn = LocalDate.of(2026, 12, 25),
+            )
+        }
+        // 未填原文保存失败后，状态仍保持 PENDING
+        assertEquals(
+            EvidenceStatus.PENDING,
+            repository.observeItemDetail(item.id).first()!!.evidence.first { it.type == "执行标准" }.status,
+        )
+
         val verified = repository.markEvidenceVerified(
             itemId = item.id,
             useAlternate = false,
             type = "执行标准",
+            excerpt = "GB/T 20808-2022 纸巾 现行",
             checkedBy = "小林",
             checkedOn = LocalDate.of(2026, 12, 25),
         )
         assertEquals(EvidenceStatus.VERIFIED, verified.status)
+        assertEquals(EvidenceSource.PACKAGING, verified.source)
+        assertEquals("GB/T 20808-2022 纸巾 现行", verified.excerpt)
         assertEquals("小林", verified.checkedBy)
         assertEquals(LocalDate.of(2026, 12, 25), verified.checkedOn)
         assertEquals("https://openstd.samr.gov.cn/bzgk/gb/", verified.sourceLink)
+
+        // 空编号条目即使打开了官方页也不能标已核
+        repository.recordOfficialPageOpened(
+            itemId = item.id,
+            useAlternate = false,
+            type = "抽检·召回",
+            openedUrl = "https://www.samrdprc.org.cn/qxzh/",
+            openedAt = openedAt,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            repository.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "抽检·召回",
+                excerpt = "查询首页无召回记录",
+                checkedBy = "小林",
+                checkedOn = LocalDate.of(2026, 12, 25),
+            )
+        }
 
         // 5. 手改编号 -> 回到 PENDING 并清空核对人和 officialOpenedAt，再次直接标已核报错
         val edited = repository.updateEvidenceNumber(item.id, useAlternate = false, type = "执行标准", newNumber = "GB/T 20808-2011")
@@ -369,8 +418,14 @@ class EvidenceFlowTest {
         assertNull(edited.checkedBy)
         assertNull(edited.checkedOn)
         assertNull(edited.officialOpenedAt)
+        assertNull(edited.excerpt)
         assertFailsWith<IllegalArgumentException> {
-            repository.markEvidenceVerified(item.id, useAlternate = false, type = "执行标准")
+            repository.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "执行标准",
+                excerpt = "旧标准原文",
+            )
         }
 
         // 6. 打开官方页后点「不一致」-> UNKNOWN 且 notes = "与官方不符"
@@ -386,6 +441,297 @@ class EvidenceFlowTest {
         assertEquals("与官方不符", mismatched.notes)
         assertNull(mismatched.checkedBy)
         assertNull(mismatched.officialOpenedAt)
+    }
+
+    @Test
+    fun c4_3_pullDowngradesIncompleteVerifiedAndPeerOpenDoesNotUnlockConfirmAndAiSourcePreserved(): Unit = runBlocking {
+        // 设备 A（用户 A）与设备 B（用户 B）同属一个家庭
+        val storeA = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
+        val repoA = ShengxinRepository(
+            db = db,
+            userIdProvider = { storeA.session.value?.user?.id ?: "local" },
+        ) {
+            val s = storeA.session.value
+            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+        }
+        val scopeA = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
+        val syncA = SyncManager(storeA, repoA, apiClient, FakeNetworkMonitor(true), scopeA).also(extraManagers::add)
+        val authA = syncA.register("w34_user_a", "password123", "小林")
+        syncA.createFamily("核对家")
+        val invite = syncA.createInvite()
+
+        val dbB = Room.inMemoryDatabaseBuilder(app, ShengxinDatabase::class.java)
+            .allowMainThreadQueries()
+            .build().also(extraDbs::add)
+        val storeB = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
+        val repoB = ShengxinRepository(
+            db = dbB,
+            userIdProvider = { storeB.session.value?.user?.id ?: "local" },
+        ) {
+            val s = storeB.session.value
+            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+        }
+        val scopeB = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
+        val syncB = SyncManager(storeB, repoB, apiClient, FakeNetworkMonitor(true), scopeB).also(extraManagers::add)
+        val authB = syncB.register("w34_user_b", "password123", "家人")
+        syncB.joinFamily(invite.code)
+
+        // A 建商品并同步到 B
+        val item = repoA.createItem("维达抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        val productId = item.preferredProductId!!
+        assertTrue(syncA.syncNow())
+        assertTrue(syncB.syncNow())
+
+        // 1. 模拟旧服务端/家人推送不完整 VERIFIED（缺 openedAt / excerpt / checkedBy 等）
+        val forgedIncomplete = SyncChangeDto(
+            table = SyncTables.EVIDENCE,
+            id = "ev-forged-incomplete",
+            clientModifiedAt = System.currentTimeMillis(),
+            deleted = false,
+            data = JsonObject().apply {
+                addProperty("productId", productId)
+                addProperty("type", "卫生标准")
+                addProperty("status", "VERIFIED")
+                addProperty("source", "AI")
+                addProperty("number", "GB 15979-2024")
+                // 故意缺少 excerpt / sourceLink / officialOpenedAt / checkedBy / checkedOn
+            },
+        )
+        val validAiVerified = SyncChangeDto(
+            table = SyncTables.EVIDENCE,
+            id = "ev-valid-ai-verified",
+            clientModifiedAt = System.currentTimeMillis() + 1,
+            deleted = false,
+            data = JsonObject().apply {
+                addProperty("productId", productId)
+                addProperty("type", "生产许可证")
+                addProperty("status", "VERIFIED")
+                addProperty("source", "AI")
+                addProperty("number", "SC10144010600001")
+                addProperty("excerpt", "省局公示有效证书原文")
+                addProperty("sourceLink", "https://psp.e-cqs.cn/aeaPP/pp/query/certificateQuery/publicityInfo.jsp")
+                addProperty("officialOpenedAt", 1766640000000L)
+                addProperty("checkedBy", "家人")
+                addProperty("checkedOn", "2026-12-25")
+            },
+        )
+        val aiPendingClue = SyncChangeDto(
+            table = SyncTables.EVIDENCE,
+            id = "ev-ai-clue",
+            clientModifiedAt = System.currentTimeMillis() + 2,
+            deleted = false,
+            data = JsonObject().apply {
+                addProperty("productId", productId)
+                addProperty("type", "执行标准")
+                addProperty("status", "PENDING")
+                addProperty("source", "AI")
+                addProperty("number", "GB/T 20808-2022")
+            },
+        )
+        apiClient.push(fakeServer.baseUrl, authB.token, listOf(forgedIncomplete, validAiVerified, aiPendingClue))
+
+        // A 拉取：不完整 VERIFIED 必须降为 PENDING 且 notes="核对信息不完整"；完整的 AI VERIFIED 保持 VERIFIED+AI
+        assertTrue(syncA.syncNow())
+        val detailAAfterPull = repoA.observeItemDetail(item.id).first()!!
+        val byTypeA = detailAAfterPull.evidence.associateBy { it.type }
+        assertEquals(EvidenceStatus.PENDING, byTypeA["卫生标准"]?.status)
+        assertEquals(INCOMPLETE_EVIDENCE_NOTE, byTypeA["卫生标准"]?.notes)
+        assertEquals(EvidenceSource.AI, byTypeA["卫生标准"]?.source)
+        assertEquals(EvidenceStatus.VERIFIED, byTypeA["生产许可证"]?.status)
+        assertEquals(EvidenceSource.AI, byTypeA["生产许可证"]?.source)
+
+        // 2. R3：B 打开「执行标准」官方页并推送到服务端；A 拉取到 officialOpenedAt!=null，但 A 本机没有打开记录
+        assertTrue(syncB.syncNow())
+        repoB.recordOfficialPageOpened(
+            itemId = item.id,
+            useAlternate = false,
+            type = "执行标准",
+            openedUrl = "https://openstd.samr.gov.cn/bzgk/gb/",
+            openedAt = Instant.parse("2026-12-25T09:00:00Z"),
+        )
+        assertTrue(syncB.syncNow())
+        assertTrue(syncA.syncNow())
+
+        val detailAWithPeerOpen = repoA.observeItemDetail(item.id).first()!!
+        val stdOnA = detailAWithPeerOpen.evidence.first { it.type == "执行标准" }
+        assertNotNull(stdOnA.officialOpenedAt) // 同步表里记录了 B 的打开时间
+        assertNull(detailAWithPeerOpen.localEvidenceOpens["执行标准"]) // 本机 A 没打开过，界面不出「一致」
+        assertFailsWith<IllegalArgumentException> {
+            repoA.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "执行标准",
+                excerpt = "企图借别人打开时间直接确认",
+            )
+        }
+
+        // 3. A 自己打开官方页 -> 填原文点一致 -> 已核，且来源保持 AI 不改写，sourceLink 记为实际打开的地址
+        repoA.recordOfficialPageOpened(
+            itemId = item.id,
+            useAlternate = false,
+            type = "执行标准",
+            openedUrl = "https://openstd.samr.gov.cn/bzgk/gb/",
+            openedAt = Instant.parse("2026-12-25T10:00:00Z"),
+        )
+        val detailAOpened = repoA.observeItemDetail(item.id).first()!!
+        assertNotNull(detailAOpened.localEvidenceOpens["执行标准"])
+
+        // 不填原文不能保存
+        assertFailsWith<IllegalArgumentException> {
+            repoA.markEvidenceVerified(
+                itemId = item.id,
+                useAlternate = false,
+                type = "执行标准",
+                excerpt = "",
+            )
+        }
+
+        val verifiedOnA = repoA.markEvidenceVerified(
+            itemId = item.id,
+            useAlternate = false,
+            type = "执行标准",
+            excerpt = "GB/T 20808-2022 纸巾 现行 实施日期2023-02-01",
+            checkedBy = authA.user.nickname,
+            checkedOn = LocalDate.of(2026, 12, 25),
+        )
+        assertEquals(EvidenceStatus.VERIFIED, verifiedOnA.status)
+        assertEquals(EvidenceSource.AI, verifiedOnA.source) // 保持 AI 不改写为 PACKAGING
+        assertEquals("GB/T 20808-2022 纸巾 现行 实施日期2023-02-01", verifiedOnA.excerpt)
+        assertEquals("https://openstd.samr.gov.cn/bzgk/gb/", verifiedOnA.sourceLink)
+        assertEquals("小林", verifiedOnA.checkedBy)
+        assertEquals(LocalDate.of(2026, 12, 25), verifiedOnA.checkedOn)
+        Unit
+    }
+
+    @Test
+    fun c4_3_legacyPhotoUploadUpdatesProductImageToMediaRefEnqueuesSyncAndRestoresOnPeer(): Unit = runBlocking {
+        val jpegBytes = ByteArrayOutputStream().apply {
+            val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 90, this)
+            bmp.recycle()
+        }.toByteArray()
+        val legacyThumb = File(app.filesDir, "thumbs/legacy_v5_thumb.jpg").apply {
+            parentFile?.mkdirs()
+            writeBytes(jpegBytes)
+        }
+        val mediaIo = AndroidProductMediaIo(app)
+
+        val storeA = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
+        val repoA = ShengxinRepository(db, userIdProvider = { storeA.session.value?.user?.id ?: "local" }) {
+            val s = storeA.session.value
+            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+        }
+        val scopeA = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
+        val syncA = SyncManager(storeA, repoA, apiClient, FakeNetworkMonitor(true), scopeA, productMediaIo = mediaIo)
+            .also(extraManagers::add)
+        val authA = syncA.register("w34_legacy_a", "password123", "小林")
+        val family = syncA.createFamily("升级图家")
+        val invite = syncA.createInvite()
+
+        // 模拟 82434bf 旧版已把绝对路径推上服务端，且本机刚完成 MIGRATION_6_7 -> v8（无待推 Product，仅有 pendingUpload=true）
+        val item = repoA.createItem("旧版带图抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        val productId = item.preferredProductId!!
+        assertTrue(syncA.syncNow())
+        val baseProd = db.productDao().getById(productId)!!
+        val legacyPath = legacyThumb.absolutePath
+        // 服务端模拟旧版保存了绝对路径
+        apiClient.push(
+            fakeServer.baseUrl,
+            authA.token,
+            listOf(
+                SyncChangeDto(
+                    table = SyncTables.PRODUCTS,
+                    id = productId,
+                    clientModifiedAt = baseProd.clientModifiedAt + 10,
+                    deleted = false,
+                    data = JsonObject().apply {
+                        addProperty("brand", baseProd.brand)
+                        addProperty("name", baseProd.name)
+                        add("spec", JsonObject())
+                        addProperty("image", legacyPath)
+                    },
+                )
+            ),
+        )
+        // 本地模拟迁移后的状态：products.image 仍是旧路径，local_product_media 标记待上传，sync_outbox 为空
+        db.productDao().upsert(baseProd.copy(image = legacyPath, clientModifiedAt = baseProd.clientModifiedAt + 10))
+        db.localProductMediaDao().upsert(
+            LocalProductMediaEntity(
+                productId = productId,
+                photoPath = legacyPath,
+                pendingUpload = true,
+                remoteVersion = baseProd.clientModifiedAt + 10,
+                packagingPaths = "",
+            )
+        )
+        db.syncOutboxDao().deleteAll()
+
+        // 一次 syncNow：上传旧图 -> R6 更新 Product.image 为 media:<id> 入队并立即推上服务端
+        assertTrue(syncA.syncNow())
+        assertEquals(productMediaRef(productId), db.productDao().getById(productId)?.image)
+        assertFalse(db.localProductMediaDao().getByProductId(productId)!!.pendingUpload)
+        val serverProd = fakeServer.getFamilyRecords(family.id)
+            .first { it.table == SyncTables.PRODUCTS && it.id == productId }
+        assertEquals(productMediaRef(productId), serverProd.data.get("image").asString)
+        assertNotNull(fakeServer.getStoredMedia(family.id, productId))
+
+        // 家人重新登录（全新空库）同步后能自动下载并显示旧图
+        val dbB = Room.inMemoryDatabaseBuilder(app, ShengxinDatabase::class.java)
+            .allowMainThreadQueries()
+            .build().also(extraDbs::add)
+        val storeB = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
+        val repoB = ShengxinRepository(dbB, userIdProvider = { storeB.session.value?.user?.id ?: "local" }) {
+            val s = storeB.session.value
+            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+        }
+        val scopeB = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(extraScopes::add)
+        val syncB = SyncManager(storeB, repoB, apiClient, FakeNetworkMonitor(true), scopeB, productMediaIo = mediaIo)
+            .also(extraManagers::add)
+        syncB.register("w34_legacy_b", "password123", "家人")
+        syncB.joinFamily(invite.code)
+        assertTrue(syncB.syncNow())
+
+        val peerSummary = repoB.observeItemSummaries().first().single()
+        val peerPhotoPath = peerSummary.preferredProduct?.image
+        assertNotNull(peerPhotoPath)
+        assertTrue(File(peerPhotoPath).isFile)
+        assertTrue(File(peerPhotoPath).length() > 0L)
+
+        legacyThumb.delete()
+        File(peerPhotoPath).delete()
+        Unit
+    }
+
+    @Test
+    fun c4_3_applianceCategoryHas3cEvidenceAndRecognizesCccNumber() = runTest(testDispatcher) {
+        val item = repository.createItem(
+            name = "小熊恒温电水壶",
+            category = Category.APPLIANCE,
+            purchaseUnit = Category.APPLIANCE.defaultPurchaseUnit(),
+            basis = Category.APPLIANCE.defaultBasis(),
+            manualGood = null,
+            manualUsual = null,
+        )
+        assertEquals("件", item.purchaseUnit)
+        assertEquals(CompareBasis.PER_PIECE, item.basis)
+        assertEquals(listOf("3C证书号", "抽检·召回"), evidenceTypesFor(Category.APPLIANCE))
+        assertEquals("https://cx.cnca.cn/", officialQueryUrl("3C证书号"))
+
+        val scan = repository.recordPackagingScan(
+            itemId = item.id,
+            useAlternate = false,
+            packagingPath = "/tmp/kettle_label.jpg",
+            thumbnailPath = null,
+            recognized = listOf(
+                EvidenceNumber("3C证书号", "2023010707123456", OcrLine("CCC认证证书编号：2023010707123456", 0, 0, 300, 30))
+            ),
+        )
+        assertEquals(listOf("3C证书号"), scan.matchedTypes)
+        val detail = repository.observeItemDetail(item.id).first()!!
+        val ccc = detail.evidence.first { it.type == "3C证书号" }
+        assertEquals(EvidenceStatus.PENDING, ccc.status)
+        assertEquals(EvidenceSource.PACKAGING, ccc.source)
+        assertEquals("2023010707123456", ccc.number)
     }
 
     @Test

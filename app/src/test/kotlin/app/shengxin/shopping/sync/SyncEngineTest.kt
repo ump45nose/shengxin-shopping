@@ -180,7 +180,11 @@ class SyncEngineTest {
                 status = EvidenceStatus.VERIFIED,
                 source = EvidenceSource.PACKAGING,
                 number = "GB/T 20808",
+                excerpt = "纸巾执行标准原文",
+                sourceLink = "https://openstd.samr.gov.cn/bzgk/gb/",
                 officialOpenedAt = Instant.now(),
+                checkedBy = "小林",
+                checkedOn = LocalDate.of(2026, 12, 25),
             )
         )
         val pur = dev.repo.savePurchase(

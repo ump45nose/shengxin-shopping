@@ -232,6 +232,86 @@ class ServerTest {
         assertEquals("205", pull(a, 5).str("nextSince"))
     }
 
+    @Test fun syncPushRejectsIncompleteVerifiedEvidenceWithoutBlockingBatch() = api {
+        val a = register("alice")
+        create(a)
+
+        fun evidenceChange(
+            id: String,
+            time: Long,
+            status: String = "VERIFIED",
+            source: String = "PACKAGING",
+            number: String? = "GB/T 20808-2022",
+            excerpt: String? = "纸巾产品执行标准原文",
+            sourceLink: String? = "https://openstd.samr.gov.cn/bzgk/gb/",
+            officialOpenedAt: Long? = 1_800_000_000_000L,
+            checkedBy: String? = "alice",
+            checkedOn: String? = "2026-12-25",
+            deleted: Boolean = false,
+        ): String {
+            val fields = buildList {
+                add(""""productId":"prod-1"""")
+                add(""""type":"执行标准"""")
+                add(""""status":"$status"""")
+                add(""""source":"$source"""")
+                number?.let { add(""""number":"$it"""") }
+                excerpt?.let { add(""""excerpt":"$it"""") }
+                sourceLink?.let { add(""""sourceLink":"$it"""") }
+                officialOpenedAt?.let { add(""""officialOpenedAt":$it""") }
+                checkedBy?.let { add(""""checkedBy":"$it"""") }
+                checkedOn?.let { add(""""checkedOn":"$it"""") }
+            }.joinToString(",")
+            return """{"table":"evidence","id":"$id","clientModifiedAt":$time,"deleted":$deleted,"data":{$fields}}"""
+        }
+
+        // 先写入一条合法 PENDING，验证后续不完整 VERIFIED 不会覆盖已有记录
+        val pendingRes = push(a, evidenceChange("ev-existing", 10, status = "PENDING", excerpt = null, sourceLink = null, officialOpenedAt = null, checkedBy = null, checkedOn = null)).single()
+        assertEquals("true", pendingRes.str("applied"))
+        assertEquals("1", pendingRes.str("serverSeq"))
+
+        // 同批含：合法 item、不完整 VERIFIED（缺 openedAt）、覆盖已有记录的不完整 VERIFIED（缺 excerpt）、完整 PACKAGING VERIFIED、完整 AI VERIFIED
+        val batchResults = push(
+            a,
+            change("item-ok", 20, "纸巾"),
+            evidenceChange("ev-no-open", 20, source = "AI", officialOpenedAt = null),
+            evidenceChange("ev-existing", 20, excerpt = null),
+            evidenceChange("ev-complete-pkg", 20, source = "PACKAGING"),
+            evidenceChange("ev-complete-ai", 20, source = "AI"),
+        )
+        assertEquals(listOf("true", "false", "false", "true", "true"), batchResults.map { it.str("applied") })
+        assertNull(batchResults[0]["error"])
+        assertEquals("invalid_evidence", batchResults[1].str("error"))
+        assertEquals("0", batchResults[1].str("serverSeq"))
+        assertEquals("invalid_evidence", batchResults[2].str("error"))
+        assertEquals("1", batchResults[2].str("serverSeq"))
+        assertNull(batchResults[3]["error"])
+        assertNull(batchResults[4]["error"])
+
+        // 再逐个验证每个缺项或非法格式都被拒，且不分配新 seq
+        val seqBefore = pull(a).str("nextSince").toLong()
+        assertEquals(4L, seqBefore)
+        val invalidBatch = push(
+            a,
+            evidenceChange("bad-num", 30, number = null),
+            evidenceChange("bad-num-blank", 30, number = "   "),
+            evidenceChange("bad-excerpt", 30, excerpt = ""),
+            evidenceChange("bad-link-null", 30, sourceLink = null),
+            evidenceChange("bad-link-scheme", 30, sourceLink = "ftp://example.org"),
+            evidenceChange("bad-checker", 30, checkedBy = null),
+            evidenceChange("bad-date-null", 30, checkedOn = null),
+            evidenceChange("bad-date-fmt", 30, checkedOn = "2026-99-99"),
+        )
+        assertTrue(invalidBatch.all { it.str("applied") == "false" && it.str("error") == "invalid_evidence" && it.str("serverSeq") == "0" })
+        assertEquals(seqBefore, pull(a).str("nextSince").toLong())
+
+        // 拉取确认：仅合法记录入库，ev-existing 仍保持 PENDING，AI VERIFIED 保持 AI 来源
+        val pulled = pull(a).list("changes").associateBy { it.str("id") }
+        assertEquals(setOf("ev-existing", "item-ok", "ev-complete-pkg", "ev-complete-ai"), pulled.keys)
+        assertEquals("PENDING", pulled.getValue("ev-existing").getValue("data").jsonObject.str("status"))
+        assertEquals("VERIFIED", pulled.getValue("ev-complete-ai").getValue("data").jsonObject.str("status"))
+        assertEquals("AI", pulled.getValue("ev-complete-ai").getValue("data").jsonObject.str("source"))
+    }
+
     @Test fun rateLimitBySource() = api {
         val token = register("alice")
         repeat(20) { request("/invites/000000", token, status = 404) }

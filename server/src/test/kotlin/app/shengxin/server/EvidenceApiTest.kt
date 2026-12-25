@@ -127,6 +127,22 @@ class EvidenceApiTest {
         assertEquals(JsonPrimitive(0), response["remainingToday"])
     }
 
+    @Test fun lookupAcceptsApplianceCategoryAnd3cEvidenceType() = fake(
+        body = """{"output":[{"type":"message","content":[
+            {"type":"output_text","text":"3C证书号｜2023010707123456｜CCC证书有效｜https://cx.cnca.cn/\n抽检·召回|未知|未知|未知"}]}]}"""
+    ) {
+        val token = register("appliance_tester")
+        val applianceInput = """{"category":"APPLIANCE","name":"恒温电水壶","brand":"小熊","spec":{"pieces":1},
+            "missingTypes":["3C证书号","抽检·召回"]}"""
+        val resp = postJson("evidence/lookup", applianceInput, token)
+        val items = resp.getValue("items").jsonArray
+        assertEquals(2, items.size)
+        assertEquals("3C证书号", items[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("2023010707123456", items[0].jsonObject["number"]?.jsonPrimitive?.content)
+        assertEquals("https://cx.cnca.cn/", items[0].jsonObject["sourceLink"]?.jsonPrimitive?.content)
+        assertEquals(JsonNull, items[1].jsonObject["number"])
+    }
+
     @Test fun failuresDoNotReturnUpstreamBody() {
         for (code in listOf(200, 500)) fake(code, """{"error":"private"}""") {
             val response = postJson("evidence/lookup", input, register("user$code"), 502)

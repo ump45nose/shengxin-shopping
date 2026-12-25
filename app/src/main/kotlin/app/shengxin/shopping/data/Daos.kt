@@ -302,12 +302,36 @@ interface LocalProductMediaDao {
     @Query("SELECT * FROM local_product_media WHERE pendingUpload = 1 AND photoPath IS NOT NULL")
     suspend fun getPendingUploads(): List<LocalProductMediaEntity>
 
-    @Query("UPDATE local_product_media SET pendingUpload = 0 WHERE productId = :productId AND photoPath = :photoPath")
-    suspend fun markUploaded(productId: String, photoPath: String)
+    @Query("UPDATE local_product_media SET pendingUpload = 0, remoteVersion = COALESCE(:remoteVersion, remoteVersion) WHERE productId = :productId AND photoPath = :photoPath")
+    suspend fun markUploaded(productId: String, photoPath: String, remoteVersion: Long? = null)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: LocalProductMediaEntity)
 
     @Query("DELETE FROM local_product_media")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface LocalEvidenceOpenDao {
+    @Query("SELECT * FROM local_evidence_opens")
+    fun observeAll(): Flow<List<LocalEvidenceOpenEntity>>
+
+    @Query("SELECT * FROM local_evidence_opens WHERE productId = :productId AND evidenceType = :evidenceType AND openerUserId = :openerUserId LIMIT 1")
+    suspend fun get(productId: String, evidenceType: String, openerUserId: String): LocalEvidenceOpenEntity?
+
+    @Query("SELECT * FROM local_evidence_opens")
+    suspend fun getAll(): List<LocalEvidenceOpenEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LocalEvidenceOpenEntity)
+
+    @Query("DELETE FROM local_evidence_opens WHERE productId = :productId AND evidenceType = :evidenceType")
+    suspend fun deleteByProductAndType(productId: String, evidenceType: String)
+
+    @Query("DELETE FROM local_evidence_opens WHERE productId = :productId AND evidenceType = :evidenceType AND openerUserId = :openerUserId")
+    suspend fun deleteForOpener(productId: String, evidenceType: String, openerUserId: String)
+
+    @Query("DELETE FROM local_evidence_opens")
     suspend fun deleteAll()
 }

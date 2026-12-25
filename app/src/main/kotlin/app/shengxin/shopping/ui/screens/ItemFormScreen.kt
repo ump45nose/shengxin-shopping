@@ -124,7 +124,7 @@ fun ItemFormScreen(
         }
     }
 
-    val unitSuffixLabel = "元${basis.unitSuffix()}"
+    val unitSuffixLabel = "元${basis.unitSuffix(category)}"
 
     Box(
         modifier = modifier
@@ -226,7 +226,7 @@ fun ItemFormScreen(
                     ) {
                         CompareBasis.entries.forEach { entry ->
                             OptionChip(
-                                text = entry.label(),
+                                text = entry.label(category),
                                 selected = basis == entry,
                                 onClick = {
                                     basis = entry

@@ -697,6 +697,7 @@ internal fun resolveSummaryRowDisplay(summary: ItemSummary): SummaryRowDisplaySt
                 formalUnitPrice = summary.unitPrice,
                 formalVerdict = summary.verdict,
                 basis = summary.item.basis,
+                category = summary.item.category,
             ),
         )
     } else {
@@ -783,7 +784,7 @@ private fun PendingSummarySubline(
 private fun SummarySubline(summary: ItemSummary) {
     val unitPrice = summary.unitPrice
     val goodLine = summary.priceLines.goodLine
-    val suffix = summary.item.basis.unitSuffix()
+    val suffix = summary.item.basis.unitSuffix(summary.item.category)
 
     val subText = buildAnnotatedString {
         if (unitPrice != null) {

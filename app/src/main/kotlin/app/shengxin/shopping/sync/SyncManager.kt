@@ -3,6 +3,7 @@ package app.shengxin.shopping.sync
 import app.shengxin.core.Category
 import app.shengxin.core.Spec
 import app.shengxin.shopping.data.LOCAL_FAMILY_ID
+import app.shengxin.shopping.data.LOCAL_USER_ID
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.SpecEmbedded
 import com.google.gson.JsonParser
@@ -89,6 +90,11 @@ class SyncManager(
         repository.bindFamilyIdFlow(
             sessionStore.session
                 .map { it?.family?.id ?: LOCAL_FAMILY_ID }
+                .distinctUntilChanged()
+        )
+        repository.bindUserIdFlow(
+            sessionStore.session
+                .map { it?.user?.id?.takeIf { id -> id.isNotBlank() } ?: LOCAL_USER_ID }
                 .distinctUntilChanged()
         )
     }
@@ -438,8 +444,14 @@ class SyncManager(
                             return@withLock false
                         }
                     }
-                    syncProductMediaLocked(baseUrl, initialSession.token, epoch)
+                    val mediaEnqueuedProducts = syncProductMediaLocked(baseUrl, initialSession.token, epoch)
                     if (!isEpochCurrent(epoch)) return@withLock false
+                    if (mediaEnqueuedProducts) {
+                        val mediaPushOutcome = pushAllPendingLocked(baseUrl, initialSession.token, epoch)
+                        if (!mediaPushOutcome.applied || !isEpochCurrent(epoch)) {
+                            return@withLock false
+                        }
+                    }
                     pushFailureCount = 0
                     pushRetryJob?.cancel()
                     _status.update {
@@ -508,8 +520,12 @@ class SyncManager(
                     if (!applied || !isEpochCurrent(epoch)) {
                         return@withLock false
                     }
-                    syncProductMediaLocked(baseUrl, initialSession.token, epoch)
+                    val mediaEnqueuedProducts = syncProductMediaLocked(baseUrl, initialSession.token, epoch)
                     if (!isEpochCurrent(epoch)) return@withLock false
+                    if (mediaEnqueuedProducts) {
+                        pushAllPendingLocked(baseUrl, initialSession.token, epoch)
+                        if (!isEpochCurrent(epoch)) return@withLock false
+                    }
                     _status.update {
                         it.copy(
                             isOnline = true,
@@ -599,26 +615,29 @@ class SyncManager(
         baseUrl: String,
         token: String,
         expectedEpoch: String,
-    ) {
-        val io = productMediaIo ?: return
+    ): Boolean {
+        val io = productMediaIo ?: return false
+        var enqueuedProducts = false
         // 1. 上传本机有主图且尚未上传的商品图
         val pendingUploads = repository.getPendingProductMediaUploads()
         for (entry in pendingUploads) {
-            if (!isEpochCurrent(expectedEpoch)) return
+            if (!isEpochCurrent(expectedEpoch)) return enqueuedProducts
             val path = entry.photoPath ?: continue
             val bytes = runCatching { io.encodeForUpload(path) }.getOrNull() ?: continue
             try {
                 apiClient.uploadProductMedia(baseUrl, token, entry.productId, bytes)
                 if (isEpochCurrent(expectedEpoch)) {
-                    repository.markProductMediaUploaded(entry.productId, path)
+                    if (repository.markProductMediaUploaded(entry.productId, path)) {
+                        enqueuedProducts = true
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
                 if (e.httpCode == 401) throw e
-                // 400/413 不重复重试；其他错误留待下次同步继续传
+                // 400/413 不重复重试且不改写 Product.image；其他错误留待下次同步继续传
                 if (e.httpCode == 400 || e.httpCode == 413) {
-                    repository.markProductMediaUploaded(entry.productId, path)
+                    repository.clearProductMediaPendingUpload(entry.productId, path)
                 }
             } catch (_: Exception) {
                 // 网络瞬断不影响主数据同步，留待下次联网重试
@@ -628,10 +647,10 @@ class SyncManager(
         // 2. 拉取家庭其他设备上传、本机尚未缓存的商品主图
         val needDownloads = repository.getProductsNeedingMediaDownload(io::fileExists)
         for (prod in needDownloads) {
-            if (!isEpochCurrent(expectedEpoch)) return
+            if (!isEpochCurrent(expectedEpoch)) return enqueuedProducts
             try {
                 val bytes = apiClient.downloadProductMedia(baseUrl, token, prod.id) ?: continue
-                if (!isEpochCurrent(expectedEpoch)) return
+                if (!isEpochCurrent(expectedEpoch)) return enqueuedProducts
                 val savedPath = io.saveDownloaded(prod.id, bytes) ?: continue
                 if (isEpochCurrent(expectedEpoch)) {
                     repository.saveDownloadedProductMedia(prod.id, savedPath, prod.clientModifiedAt)
@@ -644,6 +663,7 @@ class SyncManager(
                 // 网络错误下次同步再拉
             }
         }
+        return enqueuedProducts
     }
 
     private suspend fun <T> runCancellableSync(block: suspend () -> T): T? {

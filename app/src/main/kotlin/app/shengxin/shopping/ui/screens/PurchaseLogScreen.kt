@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
@@ -770,7 +771,7 @@ fun PurchaseLogScreen(
                                     )
                                 }
                                 Text(
-                                    text = "¥${formatUnitPrice(previewUnitPrice)}${item.basis.unitSuffix()}",
+                                    text = "¥${formatUnitPrice(previewUnitPrice)}${item.basis.unitSuffix(item.category)}",
                                     fontFamily = PaperTokens.UiFont,
                                     fontSize = 13.sp,
                                     color = PaperTokens.SubtleForeground,
@@ -783,7 +784,7 @@ fun PurchaseLogScreen(
                             Spacer(Modifier.weight(1f))
                         }
 
-                        val specHint = formatSpecSummary(baseSpec, item.basis)
+                        val specHint = formatSpecSummary(baseSpec, item.basis, item.category)
                         val specToggleLabel = when {
                             missingSpecFields.isNotEmpty() -> "补规格"
                             specHint.isNotEmpty() -> specHint
@@ -858,6 +859,7 @@ fun PurchaseLogScreen(
                     // 可折叠买入规格编辑区（缺规格或 OCR 可疑时自动展开）
                     if (showSpecEditor) {
                         PurchaseSpecEditor(
+                            category = item.category,
                             basis = item.basis,
                             purchaseUnit = item.purchaseUnit,
                             layersText = layersText,
@@ -1168,6 +1170,7 @@ private fun PurchaseRecordRow(
 
 @Composable
 private fun PurchaseSpecEditor(
+    category: Category,
     basis: CompareBasis,
     purchaseUnit: String,
     layersText: String,
@@ -1325,7 +1328,7 @@ private fun PurchaseSpecEditor(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     PaperLabeledInput(
-                        label = "片",
+                        label = if (category == Category.APPLIANCE) "件" else "片",
                         value = piecesText,
                         onValueChange = onPiecesChange,
                         isError = SpecField.PIECES in missingFields || SpecField.PIECES in suspiciousSpecs,

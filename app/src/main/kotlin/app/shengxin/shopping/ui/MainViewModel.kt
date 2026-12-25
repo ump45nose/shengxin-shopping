@@ -15,6 +15,7 @@ import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
 import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
+import app.shengxin.core.applyAiClue
 import app.shengxin.core.changeNumber
 import app.shengxin.core.evidenceTypesFor
 import app.shengxin.core.markMismatch
@@ -31,6 +32,7 @@ import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
 import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.data.LocalEvidenceOpen
 import app.shengxin.shopping.data.PendingSyncInfo
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.extractSuspiciousSpecFields
@@ -870,6 +872,7 @@ class MainViewModel internal constructor(
                     draftPackagingPaths = (state.draftPackagingPaths + packagingPath).distinct(),
                     draftThumbnailPath = state.draftThumbnailPath ?: thumbnailPath,
                     draftEvidence = nextEvidence,
+                    draftLocalOpens = state.draftLocalOpens - hitsByType.keys,
                     ocrError = if (hitsByType.isEmpty()) "未读到编号 · 照片模糊" else null,
                 )
             }
@@ -893,21 +896,32 @@ class MainViewModel internal constructor(
                 )
             }
         } else {
+            val cleanUrl = openedUrl.trim()
             _evidenceVerifyState.update { state ->
+                val target = state.draftEvidence.firstOrNull { it.type == type }
+                val resolvedUrl = cleanUrl.takeIf { it.isNotEmpty() } ?: target?.sourceLink.orEmpty()
                 val updated = state.draftEvidence.map { ev ->
                     if (ev.type == type) {
                         ev.copy(
                             officialOpenedAt = now,
-                            sourceLink = openedUrl.takeIf { it.isNotBlank() } ?: ev.sourceLink,
+                            sourceLink = resolvedUrl.takeIf { it.isNotEmpty() } ?: ev.sourceLink,
                         )
                     } else ev
                 }
-                state.copy(draftEvidence = updated)
+                val nextOpens = state.draftLocalOpens + (
+                    type to LocalEvidenceOpen(
+                        evidenceType = type,
+                        openedAt = now,
+                        openedUrl = resolvedUrl,
+                        openedNumber = target?.number?.trim()?.takeIf { it.isNotEmpty() },
+                    )
+                )
+                state.copy(draftEvidence = updated, draftLocalOpens = nextOpens)
             }
         }
     }
 
-    fun markEvidenceVerified(type: String) {
+    fun markEvidenceVerified(type: String, excerpt: String) {
         val screen = _uiState.value.screen as? AppScreen.EvidenceVerify ?: return
         if (screen.itemId != null) {
             viewModelScope.launch {
@@ -916,6 +930,7 @@ class MainViewModel internal constructor(
                         itemId = screen.itemId,
                         useAlternate = screen.useAlternate,
                         type = type,
+                        excerpt = excerpt,
                     )
                 }.onSuccess {
                     showToast("已标为已核")
@@ -927,18 +942,24 @@ class MainViewModel internal constructor(
             val actor = currentActorNickname()
             val current = _evidenceVerifyState.value
             val target = current.draftEvidence.firstOrNull { it.type == type } ?: return
+            val currentNumber = target.number?.trim()?.takeIf { it.isNotEmpty() }
             val result = runCatching {
-                require(target.officialOpenedAt != null) { "请先打开官方查询页" }
-                val prepared = if (target.source == EvidenceSource.AI) {
-                    target.copy(source = EvidenceSource.PACKAGING)
-                } else {
-                    target
-                }
-                prepared.markVerified(checkedBy = actor, checkedOn = LocalDate.now())
+                val localOpen = current.draftLocalOpens[type]
+                    ?.takeIf { it.openedNumber == currentNumber }
+                    ?: throw IllegalArgumentException("请先打开官方查询页")
+                target.copy(officialOpenedAt = localOpen.openedAt).markVerified(
+                    checkedBy = actor,
+                    excerpt = excerpt,
+                    sourceLink = localOpen.openedUrl,
+                    checkedOn = LocalDate.now(),
+                )
             }
             result.onSuccess { verified ->
                 _evidenceVerifyState.update { state ->
-                    state.copy(draftEvidence = state.draftEvidence.map { if (it.type == type) verified else it })
+                    state.copy(
+                        draftEvidence = state.draftEvidence.map { if (it.type == type) verified else it },
+                        draftLocalOpens = state.draftLocalOpens - type,
+                    )
                 }
                 showToast("已标为已核")
             }.onFailure { err ->
@@ -966,17 +987,18 @@ class MainViewModel internal constructor(
         } else {
             val current = _evidenceVerifyState.value
             val target = current.draftEvidence.firstOrNull { it.type == type } ?: return
+            val currentNumber = target.number?.trim()?.takeIf { it.isNotEmpty() }
             runCatching {
-                require(target.officialOpenedAt != null) { "请先打开官方查询页" }
-                val prepared = if (target.source == EvidenceSource.AI) {
-                    target.copy(source = EvidenceSource.PACKAGING)
-                } else {
-                    target
-                }
-                prepared.markMismatch()
+                val localOpen = current.draftLocalOpens[type]
+                    ?.takeIf { it.openedNumber == currentNumber }
+                    ?: throw IllegalArgumentException("请先打开官方查询页")
+                target.copy(officialOpenedAt = localOpen.openedAt).markMismatch()
             }.onSuccess { mismatched ->
                 _evidenceVerifyState.update { state ->
-                    state.copy(draftEvidence = state.draftEvidence.map { if (it.type == type) mismatched else it })
+                    state.copy(
+                        draftEvidence = state.draftEvidence.map { if (it.type == type) mismatched else it },
+                        draftLocalOpens = state.draftLocalOpens - type,
+                    )
                 }
                 showToast("已标为未知（与官方不符）")
             }.onFailure { err ->
@@ -1003,22 +1025,22 @@ class MainViewModel internal constructor(
                 val next = state.draftEvidence.map { ev ->
                     if (ev.type != type) {
                         ev
-                    } else if (cleaned == null) {
-                        ev.copy(
-                            number = null,
-                            status = EvidenceStatus.UNKNOWN,
-                            source = EvidenceSource.PACKAGING,
-                            officialOpenedAt = null,
-                            checkedBy = null,
-                            checkedOn = null,
-                            excerpt = null,
-                            sourceLink = null,
-                        )
+                    } else if (ev.number?.trim()?.takeIf { it.isNotEmpty() } == cleaned) {
+                        ev
                     } else {
-                        ev.changeNumber(cleaned).copy(source = EvidenceSource.PACKAGING)
+                        val nextSource = if (ev.number.isNullOrBlank() && cleaned != null) {
+                            EvidenceSource.PACKAGING
+                        } else {
+                            ev.source
+                        }
+                        ev.changeNumber(cleaned).copy(source = nextSource)
                     }
                 }
-                state.copy(draftEvidence = next, ocrError = null)
+                state.copy(
+                    draftEvidence = next,
+                    draftLocalOpens = state.draftLocalOpens - type,
+                    ocrError = null,
+                )
             }
             showToast(if (cleaned == null) "已清空编号" else "编号已更新，状态回到待核")
         }
@@ -1101,28 +1123,26 @@ class MainViewModel internal constructor(
                 } else {
                     val clueByType = resp.items.associateBy { it.type }
                     var count = 0
+                    val updatedTypes = mutableSetOf<String>()
                     _evidenceVerifyState.update { state ->
                         val next = state.draftEvidence.map { ev ->
                             if (ev.status != EvidenceStatus.UNKNOWN) return@map ev
                             val clue = clueByType[ev.type] ?: return@map ev
-                            val hasContent = !clue.number.isNullOrBlank() ||
-                                !clue.excerpt.isNullOrBlank() ||
-                                !clue.sourceLink.isNullOrBlank()
-                            if (!hasContent) return@map ev
+                            val updated = runCatching {
+                                ev.applyAiClue(
+                                    number = clue.number,
+                                    excerpt = clue.excerpt,
+                                    sourceLink = clue.sourceLink,
+                                )
+                            }.getOrNull() ?: return@map ev
                             count++
-                            ev.copy(
-                                source = EvidenceSource.AI,
-                                status = EvidenceStatus.PENDING,
-                                number = clue.number,
-                                excerpt = clue.excerpt,
-                                sourceLink = clue.sourceLink,
-                                officialOpenedAt = null,
-                                checkedBy = null,
-                                checkedOn = null,
-                                notes = null,
-                            )
+                            updatedTypes.add(ev.type)
+                            updated
                         }
-                        state.copy(draftEvidence = next)
+                        state.copy(
+                            draftEvidence = next,
+                            draftLocalOpens = state.draftLocalOpens - updatedTypes,
+                        )
                     }
                     count
                 }
@@ -1178,6 +1198,7 @@ class MainViewModel internal constructor(
                     evidenceDrafts = state.draftEvidence,
                     packagingPaths = state.draftPackagingPaths,
                     thumbnailPath = state.draftThumbnailPath,
+                    localOpens = state.draftLocalOpens,
                 )
                 _evidenceVerifyState.value = EvidenceVerifyUiState()
                 openItemDetail(created.id)

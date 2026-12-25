@@ -4,6 +4,8 @@ import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
+import app.shengxin.core.INCOMPLETE_EVIDENCE_NOTE
+import app.shengxin.core.isValidVerifiedEvidence
 import app.shengxin.shopping.data.EvidenceEntity
 import app.shengxin.shopping.data.ItemEntity
 import app.shengxin.shopping.data.ProductEntity
@@ -42,6 +44,7 @@ data class PushResultDto(
     val id: String,
     val applied: Boolean,
     val serverSeq: Long,
+    val error: String? = null,
 )
 
 data class PullResponseDto(
@@ -227,14 +230,38 @@ object SyncCodec {
 
     fun decodeEvidence(change: SyncChangeDto, familyId: String, existing: EvidenceEntity? = null): EvidenceEntity {
         val d = change.data
-        val statusName = d.optString("status")
-            ?.takeIf { name -> EvidenceStatus.entries.any { it.name == name } }
-            ?: existing?.status
-            ?: EvidenceStatus.UNKNOWN.name
+        val rawStatus = d.optString("status")
+            ?.let { name -> EvidenceStatus.entries.firstOrNull { it.name == name } }
+            ?: existing?.status?.let { name -> EvidenceStatus.entries.firstOrNull { it.name == name } }
+            ?: EvidenceStatus.UNKNOWN
         val sourceName = d.optString("source")
             ?.takeIf { name -> EvidenceSource.entries.any { it.name == name } }
             ?: existing?.source
             ?: EvidenceSource.PACKAGING.name
+        val number = d.optString("number")
+        val excerpt = d.optString("excerpt")
+        val sourceLink = d.optString("sourceLink")
+        val officialOpenedAtMs = d.optEpochMillis("officialOpenedAt")
+        val checkedBy = d.optString("checkedBy")
+        val checkedOnDate = d.optString("checkedOn")?.trim()?.let { raw ->
+            runCatching { LocalDate.parse(raw) }.getOrNull()
+        }
+        val rawNotes = d.optString("notes")
+
+        val incompleteVerified = !change.deleted &&
+            rawStatus == EvidenceStatus.VERIFIED &&
+            !isValidVerifiedEvidence(
+                number = number,
+                excerpt = excerpt,
+                sourceLink = sourceLink,
+                officialOpenedAt = officialOpenedAtMs?.let(Instant::ofEpochMilli),
+                checkedBy = checkedBy,
+                checkedOn = checkedOnDate,
+            )
+
+        val finalStatus = if (incompleteVerified) EvidenceStatus.PENDING else rawStatus
+        val finalNotes = if (incompleteVerified) INCOMPLETE_EVIDENCE_NOTE else rawNotes
+
         return EvidenceEntity(
             id = change.id,
             familyId = familyId,
@@ -244,15 +271,15 @@ object SyncCodec {
             deleted = change.deleted,
             productId = d.optString("productId") ?: existing?.productId ?: "",
             type = d.optString("type") ?: existing?.type ?: "",
-            status = statusName,
+            status = finalStatus.name,
             source = sourceName,
-            number = d.optString("number"),
-            excerpt = d.optString("excerpt"),
-            sourceLink = d.optString("sourceLink"),
-            officialOpenedAt = d.optEpochMillis("officialOpenedAt"),
-            checkedBy = d.optString("checkedBy"),
-            checkedOn = d.optString("checkedOn"),
-            notes = d.optString("notes"),
+            number = number,
+            excerpt = excerpt,
+            sourceLink = sourceLink,
+            officialOpenedAt = officialOpenedAtMs,
+            checkedBy = checkedBy,
+            checkedOn = checkedOnDate?.toString(),
+            notes = finalNotes,
         )
     }
 

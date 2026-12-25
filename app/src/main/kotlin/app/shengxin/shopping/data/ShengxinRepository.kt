@@ -8,6 +8,7 @@ import app.shengxin.core.EvidenceNumber
 import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.EvidenceSummary
+import app.shengxin.core.INCOMPLETE_EVIDENCE_NOTE
 import app.shengxin.core.Item
 import app.shengxin.core.ParsedQuote
 import app.shengxin.core.PriceLines
@@ -20,13 +21,16 @@ import app.shengxin.core.SpecField
 import app.shengxin.core.UnitPriceResult
 import app.shengxin.core.Verdict
 import app.shengxin.core.aggregate
+import app.shengxin.core.applyAiClue
 import app.shengxin.core.changeNumber
 import app.shengxin.core.evidenceTypesFor
+import app.shengxin.core.isVerifiedValid
 import app.shengxin.core.markMismatch
 import app.shengxin.core.markVerified
 import app.shengxin.core.priceLines
 import app.shengxin.core.restockEstimate
 import app.shengxin.core.unitPrice
+import app.shengxin.core.validateVerified
 import app.shengxin.core.validateVerifiedSeed
 import app.shengxin.core.verdict
 import app.shengxin.shopping.sync.EvidenceLookupItemDto
@@ -49,10 +53,12 @@ import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 
 const val LOCAL_FAMILY_ID = "local"
 const val LOCAL_NICKNAME = "我"
+const val LOCAL_USER_ID = "local"
 private const val META_LAST_SERVER_SEQ = "last_server_seq"
 private const val META_SESSION_EPOCH = "session_epoch"
 
@@ -165,6 +171,7 @@ data class ItemDetailData(
     val preferredLatestQuote: Quote? = null,
     val alternateLatestQuote: Quote? = null,
     val packagingPaths: List<String> = emptyList(),
+    val localEvidenceOpens: Map<String, LocalEvidenceOpen> = emptyMap(),
 )
 
 data class PushMarkResult(
@@ -176,12 +183,15 @@ data class PushMarkResult(
 class ShengxinRepository(
     private val db: ShengxinDatabase,
     familyIdFlow: Flow<String>? = null,
+    userIdFlow: Flow<String>? = null,
     private val onClearLocalMedia: (() -> Unit)? = null,
     private val onReminderDataChanged: (suspend () -> Unit)? = null,
     private val todayProvider: () -> LocalDate = { LocalDate.now() },
+    private val userIdProvider: (() -> String)? = null,
     private val identityProvider: () -> Pair<String, String> = { LOCAL_FAMILY_ID to LOCAL_NICKNAME },
 ) {
     private val boundFamilyIdFlow = MutableStateFlow<Flow<String>?>(familyIdFlow)
+    private val boundUserIdFlow = MutableStateFlow<Flow<String>?>(userIdFlow)
 
     internal fun bindFamilyIdFlow(flow: Flow<String>) {
         if (boundFamilyIdFlow.value == null) {
@@ -189,13 +199,30 @@ class ShengxinRepository(
         }
     }
 
+    internal fun bindUserIdFlow(flow: Flow<String>) {
+        if (boundUserIdFlow.value == null) {
+            boundUserIdFlow.value = flow
+        }
+    }
+
     private fun currentFamilyId(): String = identityProvider().first.ifBlank { LOCAL_FAMILY_ID }
+    private fun currentUserId(): String {
+        userIdProvider?.invoke()?.takeIf { it.isNotBlank() }?.let { return it }
+        val (fam, nick) = identityProvider()
+        return if (fam == LOCAL_FAMILY_ID && nick == LOCAL_NICKNAME) LOCAL_USER_ID else "$fam:$nick"
+    }
     private fun resolveUpdatedBy(override: String?): String =
         override?.takeIf { it.isNotBlank() } ?: identityProvider().second.ifBlank { LOCAL_NICKNAME }
 
     private fun activeFamilyIdFlow(): Flow<String> = boundFamilyIdFlow.flatMapLatest { bound ->
         (bound ?: flow { emit(currentFamilyId()) })
             .map { it.ifBlank { LOCAL_FAMILY_ID } }
+            .distinctUntilChanged()
+    }
+
+    private fun activeUserIdFlow(): Flow<String> = boundUserIdFlow.flatMapLatest { bound ->
+        (bound ?: flow { emit(currentUserId()) })
+            .map { it.ifBlank { LOCAL_USER_ID } }
             .distinctUntilChanged()
     }
 
@@ -391,7 +418,8 @@ class ShengxinRepository(
                 db.localQuoteMediaDao().observeAll(),
                 db.localQuoteDraftDao().observeByItem(itemId),
                 db.localProductMediaDao().observeAll(),
-            ) { detail, mediaList, draftEntities, productMediaList ->
+                combine(db.localEvidenceOpenDao().observeAll(), activeUserIdFlow()) { opens, uid -> opens to uid },
+            ) { detail, mediaList, draftEntities, productMediaList, (evidenceOpens, activeUid) ->
                 if (detail == null) return@combine null
                 val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
                 val productMediaMap = productMediaList.associateBy { it.productId }
@@ -406,6 +434,11 @@ class ShengxinRepository(
                     }
                 }?.toDomain()
                 val activePackaging = resolvedActive?.id?.let { productMediaMap[it]?.packagingPaths }
+                val localOpensMap = resolvedActive?.id?.let { prodId ->
+                    evidenceOpens
+                        .filter { it.productId == prodId && it.openerUserId == activeUid }
+                        .associate { it.evidenceType to it.toDomain() }
+                }.orEmpty()
                 detail.copy(
                     preferredProduct = resolvedPreferred,
                     alternateProduct = resolvedAlternate,
@@ -413,6 +446,7 @@ class ShengxinRepository(
                     screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
                     pendingDraft = draft,
                     packagingPaths = decodeLocalPaths(activePackaging),
+                    localEvidenceOpens = localOpensMap,
                 )
             }
         }
@@ -499,9 +533,11 @@ class ShengxinRepository(
                     val entry = entryByType[type]
                     val isVerified = entry != null &&
                         entry.status == EvidenceStatus.VERIFIED &&
-                        runCatching { validateVerifiedSeed(entry.excerpt, entry.sourceLink, entry.checkedOn) }.isSuccess
+                        runCatching {
+                            validateVerifiedSeed(entry.number, entry.excerpt, entry.sourceLink, entry.checkedOn)
+                        }.isSuccess
                     val checkedOnDate = if (isVerified) {
-                        entry?.checkedOn?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                        entry?.checkedOn?.let { runCatching { LocalDate.parse(it.trim()) }.getOrNull() }
                     } else null
                     val ev = Evidence(
                         familyId = familyId,
@@ -515,7 +551,7 @@ class ShengxinRepository(
                         number = entry?.number,
                         excerpt = if (isVerified) entry?.excerpt else null,
                         sourceLink = if (isVerified) entry?.sourceLink else null,
-                        officialOpenedAt = null,
+                        officialOpenedAt = if (isVerified) checkedOnDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant() else null,
                         checkedBy = if (isVerified) checkedBy else null,
                         checkedOn = checkedOnDate,
                         notes = entry?.notes,
@@ -907,6 +943,7 @@ class ShengxinRepository(
                 val entity = updated.toEntity()
                 db.evidenceDao().upsert(entity)
                 enqueueEvidenceLocked(entity)
+                db.localEvidenceOpenDao().deleteByProductAndType(product.id, type)
             }
         }
         return PackagingScanResult(matchedTypes = matchedTypes, totalRecognized = recognized.size)
@@ -921,24 +958,38 @@ class ShengxinRepository(
         updatedBy: String? = null,
     ): Evidence? {
         val familyId = currentFamilyId()
+        val openerUserId = currentUserId()
         val actor = resolveUpdatedBy(updatedBy)
         val item = db.itemDao().getByIdAndFamily(itemId, familyId)?.takeIf { !it.deleted }?.toCore()
             ?: return null
         val product = ensureProductForSlot(itemId, useAlternate) ?: return null
+        val cleanUrl = openedUrl.trim()
 
         return db.withTransaction {
             val checklist = ensureEvidenceChecklistLocked(product.id, item.category, familyId, actor)
             val existing = checklist.firstOrNull { it.type == type } ?: return@withTransaction null
+            val resolvedUrl = cleanUrl.takeIf { it.isNotEmpty() } ?: existing.sourceLink.orEmpty()
             val updated = existing.copy(
                 familyId = familyId,
                 clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
                 updatedBy = actor,
                 officialOpenedAt = openedAt,
-                sourceLink = openedUrl.trim().takeIf { it.isNotEmpty() } ?: existing.sourceLink,
+                sourceLink = resolvedUrl.takeIf { it.isNotEmpty() } ?: existing.sourceLink,
             )
             val entity = updated.toEntity()
             db.evidenceDao().upsert(entity)
             enqueueEvidenceLocked(entity)
+            db.localEvidenceOpenDao().upsert(
+                LocalEvidenceOpenEntity(
+                    productId = product.id,
+                    evidenceType = type,
+                    openerUserId = openerUserId,
+                    evidenceId = existing.id,
+                    openedAt = openedAt.toEpochMilli(),
+                    openedUrl = resolvedUrl,
+                    openedNumber = existing.number?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            )
             updated
         }
     }
@@ -947,10 +998,12 @@ class ShengxinRepository(
         itemId: String,
         useAlternate: Boolean,
         type: String,
+        excerpt: String,
         checkedBy: String? = null,
         checkedOn: LocalDate = todayProvider(),
     ): Evidence {
         val familyId = currentFamilyId()
+        val openerUserId = currentUserId()
         val actor = resolveUpdatedBy(checkedBy)
         val item = db.itemDao().getByIdAndFamily(itemId, familyId)?.takeIf { !it.deleted }?.toCore()
             ?: throw IllegalArgumentException("清单项不存在")
@@ -961,14 +1014,18 @@ class ShengxinRepository(
             val checklist = ensureEvidenceChecklistLocked(product.id, item.category, familyId, actor)
             val existing = checklist.firstOrNull { it.type == type }
                 ?: throw IllegalArgumentException("证据项不存在")
-            require(existing.officialOpenedAt != null) { "请先打开官方查询页" }
-            // AI 线索本身在 core 中只能待核；经用户亲自打开官方页并点击「一致」后转为人工核验（PACKAGING）再标已核
-            val prepared = if (existing.source == EvidenceSource.AI) {
-                existing.copy(source = EvidenceSource.PACKAGING)
-            } else {
-                existing
-            }
-            val verified = prepared.markVerified(checkedBy = actor, checkedOn = checkedOn).copy(
+            val currentNumber = existing.number?.trim()?.takeIf { it.isNotEmpty() }
+            val localOpen = db.localEvidenceOpenDao().get(product.id, type, openerUserId)
+                ?.takeIf { it.openedNumber == currentNumber }
+                ?: throw IllegalArgumentException("请先打开官方查询页")
+            val verified = existing.copy(
+                officialOpenedAt = Instant.ofEpochMilli(localOpen.openedAt),
+            ).markVerified(
+                checkedBy = actor,
+                excerpt = excerpt,
+                sourceLink = localOpen.openedUrl,
+                checkedOn = checkedOn,
+            ).copy(
                 familyId = familyId,
                 clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
                 updatedBy = actor,
@@ -976,6 +1033,7 @@ class ShengxinRepository(
             val entity = verified.toEntity()
             db.evidenceDao().upsert(entity)
             enqueueEvidenceLocked(entity)
+            db.localEvidenceOpenDao().deleteForOpener(product.id, type, openerUserId)
             verified
         }
     }
@@ -987,6 +1045,7 @@ class ShengxinRepository(
         updatedBy: String? = null,
     ): Evidence {
         val familyId = currentFamilyId()
+        val openerUserId = currentUserId()
         val actor = resolveUpdatedBy(updatedBy)
         val item = db.itemDao().getByIdAndFamily(itemId, familyId)?.takeIf { !it.deleted }?.toCore()
             ?: throw IllegalArgumentException("清单项不存在")
@@ -997,13 +1056,13 @@ class ShengxinRepository(
             val checklist = ensureEvidenceChecklistLocked(product.id, item.category, familyId, actor)
             val existing = checklist.firstOrNull { it.type == type }
                 ?: throw IllegalArgumentException("证据项不存在")
-            require(existing.officialOpenedAt != null) { "请先打开官方查询页" }
-            val prepared = if (existing.source == EvidenceSource.AI) {
-                existing.copy(source = EvidenceSource.PACKAGING)
-            } else {
-                existing
-            }
-            val mismatched = prepared.markMismatch().copy(
+            val currentNumber = existing.number?.trim()?.takeIf { it.isNotEmpty() }
+            val localOpen = db.localEvidenceOpenDao().get(product.id, type, openerUserId)
+                ?.takeIf { it.openedNumber == currentNumber }
+                ?: throw IllegalArgumentException("请先打开官方查询页")
+            val mismatched = existing.copy(
+                officialOpenedAt = Instant.ofEpochMilli(localOpen.openedAt),
+            ).markMismatch().copy(
                 familyId = familyId,
                 clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
                 updatedBy = actor,
@@ -1011,6 +1070,7 @@ class ShengxinRepository(
             val entity = mismatched.toEntity()
             db.evidenceDao().upsert(entity)
             enqueueEvidenceLocked(entity)
+            db.localEvidenceOpenDao().deleteForOpener(product.id, type, openerUserId)
             mismatched
         }
     }
@@ -1034,31 +1094,24 @@ class ShengxinRepository(
             val checklist = ensureEvidenceChecklistLocked(product.id, item.category, familyId, actor)
             val existing = checklist.firstOrNull { it.type == type }
                 ?: throw IllegalArgumentException("证据项不存在")
-            val updated = if (cleaned == null) {
-                existing.copy(
-                    familyId = familyId,
-                    clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
-                    updatedBy = actor,
-                    number = null,
-                    status = EvidenceStatus.UNKNOWN,
-                    source = EvidenceSource.PACKAGING,
-                    checkedBy = null,
-                    checkedOn = null,
-                    officialOpenedAt = null,
-                    excerpt = null,
-                    sourceLink = null,
-                )
-            } else {
-                existing.changeNumber(cleaned).copy(
-                    familyId = familyId,
-                    clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
-                    updatedBy = actor,
-                    source = EvidenceSource.PACKAGING,
-                )
+            if (existing.number?.trim()?.takeIf { it.isNotEmpty() } == cleaned) {
+                return@withTransaction existing
             }
+            val nextSource = if (existing.number.isNullOrBlank() && cleaned != null) {
+                EvidenceSource.PACKAGING
+            } else {
+                existing.source
+            }
+            val updated = existing.changeNumber(cleaned).copy(
+                familyId = familyId,
+                clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
+                updatedBy = actor,
+                source = nextSource,
+            )
             val entity = updated.toEntity()
             db.evidenceDao().upsert(entity)
             enqueueEvidenceLocked(entity)
+            db.localEvidenceOpenDao().deleteByProductAndType(product.id, type)
             updated
         }
     }
@@ -1083,29 +1136,22 @@ class ShengxinRepository(
                 // AI 补查绝不覆盖已有待核或已核条目（包装/人工结果不受影响）
                 if (existing.status != EvidenceStatus.UNKNOWN) continue
                 val clue = incomingByType[existing.type] ?: continue
-                val hasContent = !clue.number.isNullOrBlank() ||
-                    !clue.excerpt.isNullOrBlank() ||
-                    !clue.sourceLink.isNullOrBlank()
-                if (!hasContent) continue
+                val updated = runCatching {
+                    existing.applyAiClue(
+                        number = clue.number,
+                        excerpt = clue.excerpt,
+                        sourceLink = clue.sourceLink,
+                    )
+                }.getOrNull() ?: continue
 
-                // AI 结果只能是 PENDING，禁止设为 VERIFIED
-                val updated = existing.copy(
+                val entity = updated.copy(
                     familyId = familyId,
                     clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
                     updatedBy = actor,
-                    source = EvidenceSource.AI,
-                    status = EvidenceStatus.PENDING,
-                    number = clue.number,
-                    excerpt = clue.excerpt,
-                    sourceLink = clue.sourceLink,
-                    officialOpenedAt = null,
-                    checkedBy = null,
-                    checkedOn = null,
-                    notes = null,
-                )
-                val entity = updated.toEntity()
+                ).toEntity()
                 db.evidenceDao().upsert(entity)
                 enqueueEvidenceLocked(entity)
+                db.localEvidenceOpenDao().deleteByProductAndType(product.id, existing.type)
                 updatedCount++
             }
         }
@@ -1120,9 +1166,11 @@ class ShengxinRepository(
         evidenceDrafts: List<Evidence>,
         packagingPaths: List<String>,
         thumbnailPath: String?,
+        localOpens: Map<String, LocalEvidenceOpen> = emptyMap(),
         updatedBy: String? = null,
     ): Item {
         val familyId = currentFamilyId()
+        val openerUserId = currentUserId()
         val actor = resolveUpdatedBy(updatedBy)
         val now = Instant.now()
         val cleanName = name.trim()
@@ -1192,6 +1240,22 @@ class ShengxinRepository(
                 val evEntity = ev.toEntity()
                 db.evidenceDao().upsert(evEntity)
                 enqueueEvidenceLocked(evEntity)
+                if (ev.status != EvidenceStatus.VERIFIED) {
+                    val localOpen = localOpens[ev.type]
+                    if (localOpen != null && localOpen.openedNumber == ev.number?.trim()?.takeIf { it.isNotEmpty() }) {
+                        db.localEvidenceOpenDao().upsert(
+                            LocalEvidenceOpenEntity(
+                                productId = finalProduct.id,
+                                evidenceType = ev.type,
+                                openerUserId = openerUserId,
+                                evidenceId = ev.id,
+                                openedAt = localOpen.openedAt.toEpochMilli(),
+                                openedUrl = localOpen.openedUrl,
+                                openedNumber = localOpen.openedNumber,
+                            )
+                        )
+                    }
+                }
             }
             if (!thumbnailPath.isNullOrBlank() || packagingPaths.isNotEmpty()) {
                 db.localProductMediaDao().upsert(
@@ -1210,15 +1274,7 @@ class ShengxinRepository(
     }
 
     private fun enforceEvidenceInvariants(evidence: Evidence) {
-        if (evidence.source == EvidenceSource.AI && evidence.status == EvidenceStatus.VERIFIED) {
-            throw IllegalArgumentException("AI 线索只能待核")
-        }
-        if (evidence.status == EvidenceStatus.VERIFIED &&
-            evidence.source != EvidenceSource.PRESET &&
-            evidence.officialOpenedAt == null
-        ) {
-            throw IllegalArgumentException("请先打开官方查询页")
-        }
+        evidence.validateVerified()
     }
 
     private suspend fun ensureEvidenceChecklistLocked(
@@ -1546,8 +1602,31 @@ class ShengxinRepository(
     suspend fun getPendingProductMediaUploads(): List<LocalProductMediaEntity> =
         db.localProductMediaDao().getPendingUploads()
 
-    suspend fun markProductMediaUploaded(productId: String, photoPath: String) {
-        db.localProductMediaDao().markUploaded(productId, photoPath)
+    suspend fun markProductMediaUploaded(productId: String, photoPath: String): Boolean {
+        val actor = resolveUpdatedBy(null)
+        return db.withTransaction {
+            val product = db.productDao().getById(productId)
+            val expectedRef = productMediaRef(productId)
+            if (product != null && !product.deleted && product.image != expectedRef) {
+                val nextTs = nextModifiedInstant(Instant.ofEpochMilli(product.clientModifiedAt)).toEpochMilli()
+                val updatedProduct = product.copy(
+                    image = expectedRef,
+                    clientModifiedAt = nextTs,
+                    updatedBy = actor,
+                )
+                db.productDao().upsert(updatedProduct)
+                enqueueProductLocked(updatedProduct)
+                db.localProductMediaDao().markUploaded(productId, photoPath, remoteVersion = nextTs)
+                true
+            } else {
+                db.localProductMediaDao().markUploaded(productId, photoPath, remoteVersion = null)
+                false
+            }
+        }
+    }
+
+    suspend fun clearProductMediaPendingUpload(productId: String, photoPath: String) {
+        db.localProductMediaDao().markUploaded(productId, photoPath, remoteVersion = null)
     }
 
     suspend fun getProductsNeedingMediaDownload(fileExists: (String?) -> Boolean): List<ProductEntity> {
@@ -1717,6 +1796,17 @@ class ShengxinRepository(
                         SyncTables.PURCHASES -> db.purchaseDao().updateServerSeqIfUnchanged(row.recordId, row.clientModifiedAt, result.serverSeq)
                     }
                 } else {
+                    if (result.error == "invalid_evidence" && row.tableName == SyncTables.EVIDENCE) {
+                        val localEv = db.evidenceDao().getById(row.recordId)
+                        if (localEv != null && !localEv.deleted && !localEv.toCore().isVerifiedValid()) {
+                            db.evidenceDao().upsert(
+                                localEv.copy(
+                                    status = EvidenceStatus.PENDING.name,
+                                    notes = INCOMPLETE_EVIDENCE_NOTE,
+                                )
+                            )
+                        }
+                    }
                     hadConflict = true
                 }
             }
@@ -1822,6 +1912,7 @@ class ShengxinRepository(
                 mediaPaths.addAll(decodeLocalPaths(media.packagingPaths))
             }
 
+            db.localEvidenceOpenDao().deleteAll()
             db.localProductMediaDao().deleteAll()
             db.localReminderDao().deleteAll()
             db.localQuoteDraftDao().deleteAll()

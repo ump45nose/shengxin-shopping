@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
 import app.shengxin.core.Evidence
 import app.shengxin.core.EvidenceSource
@@ -94,6 +95,7 @@ import app.shengxin.shopping.ui.formatMonthDay
 import app.shengxin.shopping.ui.formatQuoteTime
 import app.shengxin.shopping.ui.formatTotalAmount
 import app.shengxin.shopping.ui.formatUnitPrice
+import app.shengxin.shopping.ui.formatVerifiedEvidenceBadge
 import app.shengxin.shopping.ui.label
 import app.shengxin.shopping.ui.parseYuanToFen
 import app.shengxin.shopping.ui.theme.PaperTokens
@@ -370,6 +372,7 @@ fun ItemDetailScreen(
         goodLine = goodLine,
         usual = usual,
         basis = item.basis,
+        category = item.category,
     )
 
     val fromDraftOrEdit = hasPendingDraft
@@ -640,7 +643,7 @@ fun ItemDetailScreen(
                         // C2.3：没设好价线时只显示单位价和「设好价线」，不出囤/买/等
                         NoGoodLineHero(
                             unitPrice = heroState.unitPrice,
-                            unitSuffix = item.basis.unitSuffix(),
+                            unitSuffix = item.basis.unitSuffix(item.category),
                             onSetGoodLine = onEditItem,
                         )
                         heroState.previousQuoteLine?.let { previousLine ->
@@ -655,7 +658,7 @@ fun ItemDetailScreen(
                             unitPrice = heroState.unitPrice,
                             priceSuspicious = false,
                             goodLine = goodLine,
-                            unitSuffix = item.basis.unitSuffix(),
+                            unitSuffix = item.basis.unitSuffix(item.category),
                         )
                         heroState.previousQuoteLine?.let { previousLine ->
                             PreviousQuoteHint(
@@ -851,6 +854,7 @@ fun ItemDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             QuoteFieldsPrimaryRow(
+                                category = item.category,
                                 basis = item.basis,
                                 priceText = priceText,
                                 onPriceChange = {
@@ -1051,7 +1055,7 @@ fun ItemDetailScreen(
                     val metaParts = buildList {
                         add(formatQuoteTime(displayTime))
                         if (okUnitPrice != null) {
-                            add(formatTotalAmount(okUnitPrice.totalAmount, item.basis))
+                            add(formatTotalAmount(okUnitPrice.totalAmount, item.basis, item.category))
                         }
                     }.joinToString(" · ")
 
@@ -1606,6 +1610,7 @@ private fun PriceRuler(
 
 @Composable
 private fun QuoteFieldsPrimaryRow(
+    category: Category,
     basis: CompareBasis,
     priceText: String,
     onPriceChange: (String) -> Unit,
@@ -1738,7 +1743,7 @@ private fun QuoteFieldsPrimaryRow(
             }
             CompareBasis.PER_PIECE -> {
                 PaperLabeledInput(
-                    label = "片",
+                    label = if (category == Category.APPLIANCE) "件" else "片",
                     value = piecesText,
                     onValueChange = onPiecesChange,
                     isError = piecesError,
@@ -1792,13 +1797,9 @@ private fun EvidenceSectionList(
             val subText = buildList {
                 entry.number?.takeIf { it.isNotBlank() }?.let(::add)
                 if (entry.status == EvidenceStatus.VERIFIED) {
-                    val checker = listOfNotNull(
-                        entry.checkedBy?.takeIf { it.isNotBlank() },
-                        entry.checkedOn?.let(::formatMonthDay),
-                    ).joinToString(" · ")
-                    if (checker.isNotEmpty()) add(checker)
-                } else if (entry.notes == "与官方不符") {
-                    add("与官方不符")
+                    add(formatVerifiedEvidenceBadge(entry.source, entry.checkedBy, entry.checkedOn))
+                } else if (!entry.notes.isNullOrBlank()) {
+                    add(entry.notes!!)
                 }
             }.joinToString(" · ").ifEmpty { "—" }
 
@@ -1876,13 +1877,14 @@ internal fun resolveHeroDisplay(
     goodLine: BigDecimal?,
     usual: BigDecimal?,
     basis: CompareBasis,
+    category: Category? = null,
 ): HeroDisplayState {
     val formalVerdict = formalUnitPrice?.let { verdict(it, goodLine, usual) }
     return if (hasPendingDraft) {
         HeroDisplayState(
             unitPrice = null,
             verdict = null,
-            previousQuoteLine = formatPreviousQuoteLine(formalUnitPrice, formalVerdict, basis),
+            previousQuoteLine = formatPreviousQuoteLine(formalUnitPrice, formalVerdict, basis, category),
         )
     } else {
         HeroDisplayState(
@@ -1897,9 +1899,10 @@ internal fun formatPreviousQuoteLine(
     formalUnitPrice: BigDecimal?,
     formalVerdict: Verdict?,
     basis: CompareBasis,
+    category: Category? = null,
 ): String? {
     if (formalUnitPrice == null) return null
-    val base = "上次 ¥${formatUnitPrice(formalUnitPrice)}${basis.unitSuffix()}"
+    val base = "上次 ¥${formatUnitPrice(formalUnitPrice)}${basis.unitSuffix(category)}"
     return if (formalVerdict != null) "$base · ${formalVerdict.label()}" else base
 }
 

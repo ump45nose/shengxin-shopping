@@ -8,12 +8,20 @@ class EvidenceTest {
     @Test fun categoryChecklistIsOrdered() {
         assertEquals("https://www.qybz.org.cn/user/toSearch", officialQueryUrl("执行标准", "Q/VD 001-2023"))
         assertEquals(officialQueryUrls["执行标准"], officialQueryUrl("执行标准", "QB/T 5290-2018"))
+        assertEquals("https://cx.cnca.cn/", officialQueryUrl("3C证书号", "2023010707123456"))
         val paper = listOf("执行标准", "卫生标准", "生产许可证", "抽检·召回")
         val wipes = listOf("执行标准", "卫生标准", "消毒产品卫生许可证（或备案）", "抽检·召回")
         val cleaner = listOf("执行标准", "生产许可证", "抽检·召回")
-        assertEquals(listOf(paper, paper, paper, wipes, wipes, listOf("备案号") + cleaner,
-            cleaner, cleaner, listOf("抽检·召回")), Category.entries.map(::evidenceTypesFor))
-        (Category.entries.flatMap(::evidenceTypesFor) + "3C证书号").forEach {
+        val appliance = listOf("3C证书号", "抽检·召回")
+        assertEquals(
+            listOf(
+                paper, paper, paper, wipes, wipes,
+                listOf("备案号") + cleaner, cleaner, cleaner,
+                appliance, listOf("抽检·召回"),
+            ),
+            Category.entries.map(::evidenceTypesFor),
+        )
+        Category.entries.flatMap(::evidenceTypesFor).forEach {
             assertTrue(officialQueryUrls.getValue(it).startsWith("https://"))
         }
     }
@@ -49,28 +57,123 @@ class EvidenceTest {
         assertEquals("3C证书号", parse("3C证书号 2024012345678901").type)
     }
 
-    @Test fun reviewRequiresFreshOfficialVisit() {
-        val initial = Evidence(updatedBy = "甲", productId = "a", type = "执行标准", number = "旧",
-            status = EvidenceStatus.PENDING, source = EvidenceSource.PACKAGING)
-        assertFailsWith<IllegalArgumentException> { initial.markVerified("甲") }
-        val opened = initial.copy(officialOpenedAt = Instant.EPOCH)
-        assertFailsWith<IllegalArgumentException> { opened.copy(source = EvidenceSource.AI).markVerified("甲") }
-        assertFailsWith<IllegalArgumentException> { opened.copy(source = EvidenceSource.AI).markMismatch() }
+    @Test fun reviewRequiresCompleteVerifiedFieldsAndKeepsSource() {
+        val officialUrl = "https://openstd.samr.gov.cn/bzgk/gb/"
+        val excerpt = "GB/T 20808-2022 纸巾 现行"
         val date = LocalDate.of(2026, 12, 25)
-        val verified = opened.markVerified("甲", date)
+        val complete = Evidence(
+            updatedBy = "甲",
+            productId = "a",
+            type = "执行标准",
+            number = "GB/T 20808-2022",
+            status = EvidenceStatus.VERIFIED,
+            source = EvidenceSource.PACKAGING,
+            excerpt = excerpt,
+            sourceLink = officialUrl,
+            officialOpenedAt = Instant.EPOCH,
+            checkedBy = "甲",
+            checkedOn = date,
+        )
+        assertTrue(complete.isVerifiedValid())
+        complete.validateVerified()
+
+        // R1 每个缺项都拒绝
+        val missingCases = listOf(
+            complete.copy(number = null),
+            complete.copy(number = "   "),
+            complete.copy(excerpt = null),
+            complete.copy(excerpt = "  "),
+            complete.copy(sourceLink = null),
+            complete.copy(sourceLink = "ftp://openstd.samr.gov.cn"),
+            complete.copy(sourceLink = "not-a-url"),
+            complete.copy(officialOpenedAt = null),
+            complete.copy(checkedBy = null),
+            complete.copy(checkedBy = " "),
+            complete.copy(checkedOn = null),
+        )
+        for (invalid in missingCases) {
+            assertFalse(invalid.isVerifiedValid(), "Expected invalid: $invalid")
+            assertFailsWith<IllegalArgumentException>("Expected failure for: $invalid") {
+                invalid.validateVerified()
+            }
+        }
+
+        // markVerified 缺任一项都拒绝
+        val initial = Evidence(
+            updatedBy = "甲",
+            productId = "a",
+            type = "执行标准",
+            number = "GB/T 20808-2022",
+            status = EvidenceStatus.PENDING,
+            source = EvidenceSource.PACKAGING,
+        )
+        assertFailsWith<IllegalArgumentException> { initial.markVerified("甲", excerpt, officialUrl, date) }
+        val opened = initial.copy(officialOpenedAt = Instant.EPOCH)
+        assertFailsWith<IllegalArgumentException> { opened.copy(number = null).markVerified("甲", excerpt, officialUrl, date) }
+        assertFailsWith<IllegalArgumentException> { opened.markVerified("甲", "  ", officialUrl, date) }
+        assertFailsWith<IllegalArgumentException> { opened.markVerified("甲", excerpt, "invalid-url", date) }
+        assertFailsWith<IllegalArgumentException> { opened.markVerified(" ", excerpt, officialUrl, date) }
+
+        val verified = opened.markVerified("甲", excerpt, officialUrl, date)
         assertEquals(EvidenceStatus.VERIFIED, verified.status)
+        assertEquals(EvidenceSource.PACKAGING, verified.source)
+        assertEquals(excerpt, verified.excerpt)
+        assertEquals(officialUrl, verified.sourceLink)
         assertEquals("甲", verified.checkedBy)
         assertEquals(date, verified.checkedOn)
-        assertEquals(verified, verified.changeNumber("旧"))
-        val edited = verified.changeNumber("新")
+
+        // AI 补查这一步只能落 PENDING；人工打开官方页并满足 R1 后可已核，且来源保持 AI 不改写
+        val aiPending = initial.copy(status = EvidenceStatus.UNKNOWN, number = null)
+            .applyAiClue("GB/T 20808-2022", "AI 摘录", officialUrl)
+        assertEquals(EvidenceSource.AI, aiPending.source)
+        assertEquals(EvidenceStatus.PENDING, aiPending.status)
+        assertNull(aiPending.officialOpenedAt)
+        assertNull(aiPending.checkedBy)
+        assertFailsWith<IllegalArgumentException> { aiPending.markVerified("甲", excerpt, officialUrl, date) }
+        val aiVerified = aiPending.copy(officialOpenedAt = Instant.EPOCH)
+            .markVerified("甲", excerpt, officialUrl, date)
+        assertEquals(EvidenceStatus.VERIFIED, aiVerified.status)
+        assertEquals(EvidenceSource.AI, aiVerified.source)
+        assertEquals(excerpt, aiVerified.excerpt)
+        assertEquals("甲", aiVerified.checkedBy)
+        assertEquals(date, aiVerified.checkedOn)
+
+        // AI 线索打开官方页后标不一致，保留原来源 AI
+        val aiMismatch = aiPending.copy(officialOpenedAt = Instant.EPOCH).markMismatch()
+        assertEquals(EvidenceStatus.UNKNOWN, aiMismatch.status)
+        assertEquals(EvidenceSource.AI, aiMismatch.source)
+        assertEquals("与官方不符", aiMismatch.notes)
+        assertNull(aiMismatch.checkedBy)
+        assertNull(aiMismatch.officialOpenedAt)
+
+        // 改编号回待核且清空核对信息（checkedBy / checkedOn / officialOpenedAt / excerpt / sourceLink）
+        assertEquals(verified, verified.changeNumber("GB/T 20808-2022"))
+        val edited = verified.changeNumber("GB/T 20808-2011")
         assertEquals(EvidenceStatus.PENDING, edited.status)
+        assertEquals("GB/T 20808-2011", edited.number)
         assertNull(edited.checkedBy)
         assertNull(edited.checkedOn)
         assertNull(edited.officialOpenedAt)
-        assertFailsWith<IllegalArgumentException> { edited.markVerified("乙") }
+        assertNull(edited.excerpt)
+        assertNull(edited.sourceLink)
+        assertFailsWith<IllegalArgumentException> { edited.markVerified("乙", excerpt, officialUrl, date) }
+
+        val cleared = verified.changeNumber("   ")
+        assertEquals(EvidenceStatus.UNKNOWN, cleared.status)
+        assertNull(cleared.number)
+        assertNull(cleared.checkedBy)
+        assertNull(cleared.excerpt)
+
         val mismatch = verified.markMismatch()
         assertEquals(EvidenceStatus.UNKNOWN, mismatch.status)
         assertEquals("与官方不符", mismatch.notes)
         assertNull(mismatch.checkedBy)
+
+        // 预置卡格式校验同样要求 number + excerpt + sourceLink + checkedOn
+        validateVerifiedSeed("GB/T 20808-2022", excerpt, officialUrl, "2026-12-25")
+        assertFailsWith<IllegalArgumentException> { validateVerifiedSeed(null, excerpt, officialUrl, "2026-12-25") }
+        assertFailsWith<IllegalArgumentException> { validateVerifiedSeed("GB/T 20808-2022", "", officialUrl, "2026-12-25") }
+        assertFailsWith<IllegalArgumentException> { validateVerifiedSeed("GB/T 20808-2022", excerpt, "bad", "2026-12-25") }
+        assertFailsWith<IllegalArgumentException> { validateVerifiedSeed("GB/T 20808-2022", excerpt, officialUrl, "2026-99-99") }
     }
 }

@@ -263,6 +263,7 @@ class ShengxinApiClient(
                 id = r.get("id").asString,
                 applied = r.get("applied").asBoolean,
                 serverSeq = r.get("serverSeq").asLong,
+                error = r.get("error")?.takeIf { !it.isJsonNull }?.asString,
             )
         }
     }

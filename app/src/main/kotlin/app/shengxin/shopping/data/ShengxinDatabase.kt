@@ -20,8 +20,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncMetadataEntity::class,
         LocalReminderEntity::class,
         LocalProductMediaEntity::class,
+        LocalEvidenceOpenEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class ShengxinDatabase : RoomDatabase() {
@@ -36,6 +37,7 @@ abstract class ShengxinDatabase : RoomDatabase() {
     abstract fun syncMetadataDao(): SyncMetadataDao
     abstract fun localReminderDao(): LocalReminderDao
     abstract fun localProductMediaDao(): LocalProductMediaDao
+    abstract fun localEvidenceOpenDao(): LocalEvidenceOpenDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -248,13 +250,26 @@ abstract class ShengxinDatabase : RoomDatabase() {
                     WHERE `image` IS NOT NULL AND `image` != '' AND `image` NOT LIKE 'media:%'
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     """
-                    UPDATE `products`
-                    SET `image` = 'media:' || `id`
-                    WHERE `image` IS NOT NULL AND `image` != '' AND `image` NOT LIKE 'media:%'
+                    CREATE TABLE IF NOT EXISTS `local_evidence_opens` (
+                        `productId` TEXT NOT NULL,
+                        `evidenceType` TEXT NOT NULL,
+                        `openerUserId` TEXT NOT NULL,
+                        `evidenceId` TEXT NOT NULL,
+                        `openedAt` INTEGER NOT NULL,
+                        `openedUrl` TEXT NOT NULL,
+                        `openedNumber` TEXT,
+                        PRIMARY KEY(`productId`, `evidenceType`, `openerUserId`)
+                    )
                     """.trimIndent()
                 )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_evidence_opens_productId` ON `local_evidence_opens` (`productId`)")
             }
         }
 
@@ -269,6 +284,7 @@ abstract class ShengxinDatabase : RoomDatabase() {
             MIGRATION_4_5,
             MIGRATION_5_6,
             MIGRATION_6_7,
+            MIGRATION_7_8,
         ).build()
     }
 }

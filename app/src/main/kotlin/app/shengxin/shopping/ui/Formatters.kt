@@ -85,7 +85,7 @@ fun formatDaysUntilShort(daysUntil: Long): String = when {
 
 fun formatIntervalDays(days: Int): String = "每 $days 天"
 
-fun formatSpecSummary(spec: Spec, basis: CompareBasis): String {
+fun formatSpecSummary(spec: Spec, basis: CompareBasis, category: Category? = null): String {
     val parts = buildList {
         when (basis) {
             CompareBasis.PER_100_PULLS -> {
@@ -110,7 +110,8 @@ fun formatSpecSummary(spec: Spec, basis: CompareBasis): String {
                 (spec.packsPerUnit ?: spec.packs)?.takeIf { it > 1 }?.let { add("${it}瓶") }
             }
             CompareBasis.PER_PIECE -> {
-                spec.pieces?.let { add("${it}片") }
+                val pieceUnit = if (category == Category.APPLIANCE) "件" else "片"
+                spec.pieces?.let { add("${it}$pieceUnit") }
                 (spec.packsPerUnit ?: spec.packs)?.takeIf { it > 1 }?.let { add("${it}包") }
             }
         }
@@ -123,7 +124,7 @@ fun formatItemModifiedLine(updatedBy: String, clientModifiedAt: Instant): String
     return "$actor · ${formatQuoteTime(clientModifiedAt)} 修改"
 }
 
-fun formatTotalAmount(totalAmount: BigDecimal, basis: CompareBasis): String {
+fun formatTotalAmount(totalAmount: BigDecimal, basis: CompareBasis, category: Category? = null): String {
     val formatted = if (basis == CompareBasis.PER_SQUARE_METER_SINGLE_LAYER) {
         decimalNumberFormat.format(totalAmount.setScale(1, RoundingMode.HALF_UP))
     } else {
@@ -134,7 +135,7 @@ fun formatTotalAmount(totalAmount: BigDecimal, basis: CompareBasis): String {
         CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "㎡"
         CompareBasis.PER_GRAM -> "克"
         CompareBasis.PER_ML -> "毫升"
-        CompareBasis.PER_PIECE -> "片"
+        CompareBasis.PER_PIECE -> if (category == Category.APPLIANCE) "件" else "片"
     }
     return "共 $formatted $unit"
 }
@@ -186,6 +187,7 @@ fun Category.label(): String = when (this) {
     Category.TOOTHPASTE -> "牙膏"
     Category.LAUNDRY -> "洗衣液"
     Category.DISH_SOAP -> "洗洁精"
+    Category.APPLIANCE -> "电器"
     Category.OTHER -> "其他"
 }
 
@@ -194,7 +196,7 @@ fun Category.defaultPurchaseUnit(): String = when (this) {
     Category.WIPES, Category.MOIST_TOILET_PAPER -> "包"
     Category.TOOTHPASTE -> "支"
     Category.LAUNDRY, Category.DISH_SOAP -> "瓶"
-    Category.OTHER -> "件"
+    Category.APPLIANCE, Category.OTHER -> "件"
 }
 
 fun Category.defaultBasis(): CompareBasis = when (this) {
@@ -203,6 +205,7 @@ fun Category.defaultBasis(): CompareBasis = when (this) {
     Category.WIPES, Category.MOIST_TOILET_PAPER -> CompareBasis.PER_PIECE
     Category.TOOTHPASTE -> CompareBasis.PER_GRAM
     Category.LAUNDRY, Category.DISH_SOAP -> CompareBasis.PER_ML
+    Category.APPLIANCE -> CompareBasis.PER_PIECE
     Category.OTHER -> CompareBasis.PER_GRAM
 }
 
@@ -211,23 +214,23 @@ fun Category.placeholderIcon(): PcIconName = when (this) {
     Category.WIPES, Category.MOIST_TOILET_PAPER -> PcIconName.STACK
     Category.TOOTHPASTE -> PcIconName.SPARK
     Category.LAUNDRY, Category.DISH_SOAP -> PcIconName.WAVE
-    Category.OTHER -> PcIconName.TAG
+    Category.APPLIANCE, Category.OTHER -> PcIconName.TAG
 }
 
-fun CompareBasis.label(): String = when (this) {
+fun CompareBasis.label(category: Category? = null): String = when (this) {
     CompareBasis.PER_100_PULLS -> "每百抽"
     CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "每㎡单层"
     CompareBasis.PER_GRAM -> "每克"
     CompareBasis.PER_ML -> "每毫升"
-    CompareBasis.PER_PIECE -> "每片"
+    CompareBasis.PER_PIECE -> if (category == Category.APPLIANCE) "每件" else "每片"
 }
 
-fun CompareBasis.unitSuffix(): String = when (this) {
+fun CompareBasis.unitSuffix(category: Category? = null): String = when (this) {
     CompareBasis.PER_100_PULLS -> "/百抽"
     CompareBasis.PER_SQUARE_METER_SINGLE_LAYER -> "/㎡单层"
     CompareBasis.PER_GRAM -> "/克"
     CompareBasis.PER_ML -> "/毫升"
-    CompareBasis.PER_PIECE -> "/片"
+    CompareBasis.PER_PIECE -> if (category == Category.APPLIANCE) "/件" else "/片"
 }
 
 fun Verdict.label(): String = when (this) {
@@ -261,17 +264,34 @@ fun EvidenceSource.label(): String = when (this) {
     EvidenceSource.PRESET -> "预置"
 }
 
+fun formatVerifiedEvidenceBadge(
+    source: EvidenceSource,
+    checkedBy: String?,
+    checkedOn: LocalDate?,
+): String {
+    val reviewer = listOfNotNull(
+        checkedBy?.trim()?.takeIf { it.isNotEmpty() },
+        checkedOn?.let(::formatMonthDay),
+    ).joinToString(" · ")
+    return if (reviewer.isNotEmpty()) {
+        "${source.label()} · 已核 $reviewer"
+    } else {
+        "${source.label()} · 已核"
+    }
+}
+
 fun formatCardSpecSummary(spec: Spec, category: Category): String {
     val packCount = spec.packsPerUnit ?: spec.packs
     val packUnit = when (category) {
         Category.TOILET_PAPER -> "卷"
         Category.LAUNDRY, Category.DISH_SOAP -> "瓶"
         Category.TOOTHPASTE -> "支"
+        Category.APPLIANCE -> "件"
         else -> "包"
     }
     val contentPart = when {
         spec.pulls != null -> "${spec.pulls} 抽"
-        spec.pieces != null -> "${spec.pieces} 片"
+        spec.pieces != null -> "${spec.pieces} ${if (category == Category.APPLIANCE) "件" else "片"}"
         spec.grams != null -> "${spec.grams} 克"
         spec.milliliters != null -> "${spec.milliliters} 毫升"
         else -> null

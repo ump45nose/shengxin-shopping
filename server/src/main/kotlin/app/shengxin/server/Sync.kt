@@ -1,11 +1,18 @@
 package app.shengxin.server
 
+import app.shengxin.core.EvidenceStatus
+import app.shengxin.core.isValidVerifiedEvidence
 import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import java.sql.Connection
+import java.time.Instant
+import java.time.LocalDate
 
 @Serializable internal data class Change(
     val table: String,
@@ -26,12 +33,50 @@ import java.sql.Connection
 )
 
 @Serializable internal data class Push(val changes: List<Change>)
-@Serializable internal data class Applied(val table: String, val id: String, val applied: Boolean, val serverSeq: Long)
+@Serializable internal data class Applied(
+    val table: String,
+    val id: String,
+    val applied: Boolean,
+    val serverSeq: Long,
+    val error: String? = null,
+)
 @Serializable internal data class Results(val results: List<Applied>)
 @Serializable internal data class Pull(val changes: List<Record>, val nextSince: Long, val hasMore: Boolean)
 
 private val tables = setOf("items", "products", "quotes", "evidence", "purchases")
 private data class Previous(val modified: Long, val seq: Long, val data: String, val deleted: Boolean)
+
+private fun JsonObject.str(key: String): String? {
+    val el = this[key] ?: return null
+    if (el is JsonNull || el !is JsonPrimitive || !el.isString) return null
+    return el.content
+}
+
+private fun JsonObject.instant(key: String): Instant? {
+    val el = this[key] ?: return null
+    if (el is JsonNull || el !is JsonPrimitive) return null
+    return if (el.isString) {
+        val text = el.content.trim()
+        text.toLongOrNull()?.let(Instant::ofEpochMilli)
+            ?: runCatching { Instant.parse(text) }.getOrNull()
+    } else {
+        el.longOrNull?.let(Instant::ofEpochMilli)
+    }
+}
+
+private fun isValidEvidenceChange(deleted: Boolean, data: JsonObject): Boolean {
+    if (deleted) return true
+    if (data.str("status") != EvidenceStatus.VERIFIED.name) return true
+    val checkedOn = data.str("checkedOn")?.trim()?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+    return isValidVerifiedEvidence(
+        number = data.str("number"),
+        excerpt = data.str("excerpt"),
+        sourceLink = data.str("sourceLink"),
+        officialOpenedAt = data.instant("officialOpenedAt"),
+        checkedBy = data.str("checkedBy"),
+        checkedOn = checkedOn,
+    )
+}
 
 internal fun Connection.push(identity: Identity, changes: List<Change>): Pair<Results, Long?> {
     val family = identity.requireFamily()
@@ -42,6 +87,9 @@ internal fun Connection.push(identity: Identity, changes: List<Change>): Pair<Re
         val old = rows(
             "SELECT modified,seq,data,deleted FROM records WHERE family_id=? AND kind=? AND id=?", family, table, id
         ) { Previous(it.getLong(1), it.getLong(2), it.getString(3), it.getBoolean(4)) }.singleOrNull()
+        if (table == "evidence" && !isValidEvidenceChange(deleted, data)) {
+            return@map Applied(table, id, false, old?.seq ?: 0L, "invalid_evidence")
+        }
         if (old != null) {
             if (modified < old.modified) return@map Applied(table, id, false, old.seq)
             // 同一毫秒也可能有多次编辑，JSON 对象的字段顺序不影响内容。

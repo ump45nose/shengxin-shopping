@@ -4,6 +4,7 @@ import android.app.Application
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.LOCAL_FAMILY_ID
 import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.data.LOCAL_USER_ID
 import app.shengxin.shopping.data.ShengxinDatabase
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.reminder.AndroidAlarmPlatform
@@ -45,6 +46,12 @@ class ShengxinApp : Application() {
             familyIdFlow = sessionStore.session
                 .map { it?.family?.id ?: LOCAL_FAMILY_ID }
                 .distinctUntilChanged(),
+            userIdFlow = sessionStore.session
+                .map { it?.user?.id?.takeIf { id -> id.isNotBlank() } ?: LOCAL_USER_ID }
+                .distinctUntilChanged(),
+            userIdProvider = {
+                sessionStore.session.value?.user?.id?.takeIf { it.isNotBlank() } ?: LOCAL_USER_ID
+            },
             onClearLocalMedia = { ImageStorage.clearAllLocalMedia(this) },
             onReminderDataChanged = { reminderScheduler.rescheduleAll() },
         )

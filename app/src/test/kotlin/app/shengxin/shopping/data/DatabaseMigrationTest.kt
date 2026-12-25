@@ -115,6 +115,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
                 ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
             )
             .allowMainThreadQueries()
             .build()
@@ -237,6 +238,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
                 ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
             )
             .allowMainThreadQueries()
             .build()
@@ -349,6 +351,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
                 ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
             )
             .allowMainThreadQueries()
             .build()
@@ -457,6 +460,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
                 ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
             )
             .allowMainThreadQueries()
             .build()
@@ -547,14 +551,16 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_4_5,
                 ShengxinDatabase.MIGRATION_5_6,
                 ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
             )
             .allowMainThreadQueries()
             .build()
 
         try {
             val repo = ShengxinRepository(migratedDb) { "fam-6" to "我" }
-            // 旧版 products.image 的本机绝对路径已迁入 local_product_media 并标记 pendingUpload=true
-            assertEquals("media:prod-legacy-img", migratedDb.productDao().getById("prod-legacy-img")?.image)
+            // 旧版 products.image 的本机绝对路径已迁入 local_product_media 并标记 pendingUpload=true；
+            // 同步表 products.image 暂保持原值，待上传成功后由 R6 改为 media:<id> 并入队同步
+            assertEquals("/data/user/0/app/files/thumbs/old.jpg", migratedDb.productDao().getById("prod-legacy-img")?.image)
             val migratedMedia = migratedDb.localProductMediaDao().getByProductId("prod-legacy-img")
             assertNotNull(migratedMedia)
             assertEquals("/data/user/0/app/files/thumbs/old.jpg", migratedMedia.photoPath)
@@ -565,10 +571,106 @@ class DatabaseMigrationTest {
             val summary = repo.observeItemSummaries().first().single()
             assertEquals("/data/user/0/app/files/thumbs/old.jpg", summary.preferredProduct?.image)
             assertEquals("2027-01-10", migratedDb.localReminderDao().getByItemId("item-v6")?.restockDate)
+
+            // R6：旧图上传成功后，将 Product.image 改为 media:<id> 并作为一次 Product 修改进同步队列
+            val enqueued = repo.markProductMediaUploaded("prod-legacy-img", "/data/user/0/app/files/thumbs/old.jpg")
+            assertTrue(enqueued)
+            assertEquals("media:prod-legacy-img", migratedDb.productDao().getById("prod-legacy-img")?.image)
+            assertFalse(migratedDb.localProductMediaDao().getByProductId("prod-legacy-img")!!.pendingUpload)
+            val productOutbox = repo.getAllOutbox().single { it.tableName == "products" && it.recordId == "prod-legacy-img" }
+            assertTrue(productOutbox.payloadJson.contains("media:prod-legacy-img"))
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    @Test
+    fun migratesV7ToV8PreservingDataAndAddingLocalEvidenceOpensTable() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "shengxin_migration_v7_v8_${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val nowMs = 1766640000000L
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            createV7Schema(rawDb)
+            rawDb.execSQL(
+                """
+                INSERT INTO `products` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `brand`, `name`, `barcode`, `image`, `evidenceCardId`, `brandIcon`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('prod-v7', 'fam-7', $nowMs, 1, '我', 0, '维达', '维达抽纸', NULL, 'media:prod-v7', NULL, NULL, 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `items` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `name`, `category`, `purchaseUnit`, `basis`,
+                    `preferredProductId`, `alternateProductId`, `manualGood`, `manualUsual`, `manualRestock`
+                ) VALUES
+                    ('item-v7', 'fam-7', $nowMs, 2, '我', 0, '维达抽纸', 'TISSUE', '提', 'PER_100_PULLS', 'prod-v7', NULL, '1.50', NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `local_product_media` (`productId`, `photoPath`, `pendingUpload`, `remoteVersion`, `packagingPaths`)
+                VALUES ('prod-v7', '/tmp/v7.jpg', 0, $nowMs, '')
+                """.trimIndent()
+            )
+            rawDb.version = 7
+        } finally {
+            rawDb.close()
+        }
+
+        val migratedDb = Room.databaseBuilder(context, ShengxinDatabase::class.java, dbName)
+            .addMigrations(
+                ShengxinDatabase.MIGRATION_1_2,
+                ShengxinDatabase.MIGRATION_2_3,
+                ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
+                ShengxinDatabase.MIGRATION_5_6,
+                ShengxinDatabase.MIGRATION_6_7,
+                ShengxinDatabase.MIGRATION_7_8,
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val repo = ShengxinRepository(migratedDb, userIdProvider = { "user-a" }) { "fam-7" to "我" }
+            assertEquals("维达抽纸", repo.observeItemSummaries().first().single().item.name)
+            assertEquals("/tmp/v7.jpg", migratedDb.localProductMediaDao().getByProductId("prod-v7")?.photoPath)
+            assertTrue(migratedDb.localEvidenceOpenDao().getAll().isEmpty())
+
+            val open = LocalEvidenceOpenEntity(
+                productId = "prod-v7",
+                evidenceType = "执行标准",
+                openerUserId = "user-a",
+                evidenceId = "ev-1",
+                openedAt = nowMs,
+                openedUrl = "https://openstd.samr.gov.cn/bzgk/gb/",
+                openedNumber = "GB/T 20808-2022",
+            )
+            migratedDb.localEvidenceOpenDao().upsert(open)
+            assertEquals(open, migratedDb.localEvidenceOpenDao().get("prod-v7", "执行标准", "user-a"))
+            assertNull(migratedDb.localEvidenceOpenDao().get("prod-v7", "执行标准", "user-b"))
+
+            repo.clearAllDataForLogout()
+            assertTrue(migratedDb.localEvidenceOpenDao().getAll().isEmpty())
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    private fun createV7Schema(db: SQLiteDatabase) {
+        createV6Schema(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS `local_product_media` (`productId` TEXT NOT NULL, `photoPath` TEXT, `pendingUpload` INTEGER NOT NULL, `remoteVersion` INTEGER, `packagingPaths` TEXT NOT NULL, PRIMARY KEY(`productId`))")
     }
 
     private fun createV6Schema(db: SQLiteDatabase) {

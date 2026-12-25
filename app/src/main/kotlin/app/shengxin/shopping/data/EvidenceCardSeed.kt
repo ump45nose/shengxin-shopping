@@ -189,9 +189,9 @@ object EvidenceSeedLoader {
         val checkedOn = obj.optString("checkedOn")?.trim()?.takeIf { it.isNotEmpty() }
         val notes = obj.optString("notes")?.trim()?.takeIf { it.isNotEmpty() }
 
-        // 预置卡不出 PENDING；标 VERIFIED 的条目必须通过 core 官方原文校验，否则降为 UNKNOWN
+        // 预置卡不出 PENDING；标 VERIFIED 的条目必须通过 core 官方原文校验（含编号），否则降为 UNKNOWN
         val validatedVerified = rawStatus == EvidenceStatus.VERIFIED &&
-            runCatching { validateVerifiedSeed(excerpt, sourceLink, checkedOn) }.isSuccess
+            runCatching { validateVerifiedSeed(number, excerpt, sourceLink, checkedOn) }.isSuccess
         val status = if (validatedVerified) EvidenceStatus.VERIFIED else EvidenceStatus.UNKNOWN
 
         return EvidenceSeedEntry(

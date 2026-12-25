@@ -2,6 +2,7 @@ package app.shengxin.shopping.ui
 
 import app.shengxin.core.Category
 import app.shengxin.core.CompareBasis
+import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Item
 import app.shengxin.core.PriceLines
@@ -17,6 +18,7 @@ import app.shengxin.shopping.ui.screens.formatPreviousQuoteLine
 import app.shengxin.shopping.ui.screens.resolveHeroDisplay
 import app.shengxin.shopping.ui.screens.resolveSummaryRowDisplay
 import java.math.BigDecimal
+import java.time.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -279,5 +281,21 @@ class AppHelpersTest {
         val normal = resolveSummaryRowDisplay(baseSummary.copy(hasPendingDraft = false))
         assertFalse(normal.isPendingDraft)
         assertNull(normal.previousQuoteLine)
+    }
+
+    @Test
+    fun formatsVerifiedEvidenceBadgeAndApplianceCategoryDefaults() {
+        val date = LocalDate.of(2026, 12, 25)
+        assertEquals("AI · 已核 小林 · 12/25", formatVerifiedEvidenceBadge(EvidenceSource.AI, "小林", date))
+        assertEquals("包装 · 已核 小林 · 12/25", formatVerifiedEvidenceBadge(EvidenceSource.PACKAGING, "小林", date))
+        assertEquals("预置 · 已核 省心购物整理 · 12/25", formatVerifiedEvidenceBadge(EvidenceSource.PRESET, "省心购物整理", date))
+
+        assertEquals("电器", Category.APPLIANCE.label())
+        assertEquals("件", Category.APPLIANCE.defaultPurchaseUnit())
+        assertEquals(CompareBasis.PER_PIECE, Category.APPLIANCE.defaultBasis())
+        assertEquals("每件", CompareBasis.PER_PIECE.label(Category.APPLIANCE))
+        assertEquals("/件", CompareBasis.PER_PIECE.unitSuffix(Category.APPLIANCE))
+        assertEquals("每片", CompareBasis.PER_PIECE.label(Category.WIPES))
+        assertEquals("/片", CompareBasis.PER_PIECE.unitSuffix(Category.WIPES))
     }
 }

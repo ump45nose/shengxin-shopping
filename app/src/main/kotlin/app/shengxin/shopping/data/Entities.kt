@@ -246,6 +246,36 @@ data class LocalProductMediaEntity(
     val packagingPaths: String = "",
 )
 
+// 本机私有表（不同步）：记录本机当前登录账号打开过哪些证据条目的官方查询页，不跨人解锁确认按钮
+@Entity(
+    tableName = "local_evidence_opens",
+    primaryKeys = ["productId", "evidenceType", "openerUserId"],
+    indices = [Index("productId")],
+)
+data class LocalEvidenceOpenEntity(
+    val productId: String,
+    val evidenceType: String,
+    val openerUserId: String,
+    val evidenceId: String,
+    val openedAt: Long,
+    val openedUrl: String,
+    val openedNumber: String?,
+)
+
+data class LocalEvidenceOpen(
+    val evidenceType: String,
+    val openedAt: Instant,
+    val openedUrl: String,
+    val openedNumber: String?,
+)
+
+fun LocalEvidenceOpenEntity.toDomain(): LocalEvidenceOpen = LocalEvidenceOpen(
+    evidenceType = evidenceType,
+    openedAt = Instant.ofEpochMilli(openedAt),
+    openedUrl = openedUrl,
+    openedNumber = openedNumber,
+)
+
 const val PRODUCT_MEDIA_PREFIX = "media:"
 
 fun productMediaRef(productId: String): String = "$PRODUCT_MEDIA_PREFIX$productId"
