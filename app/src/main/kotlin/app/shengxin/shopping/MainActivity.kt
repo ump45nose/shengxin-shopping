@@ -153,6 +153,7 @@ private fun ShengxinRoot(
     Box(modifier = Modifier.fillMaxSize()) {
         when (val screen = uiState.screen) {
             is AppScreen.Login -> {
+                val expiredAccount = session?.takeIf { it.reauthRequired }?.user?.account
                 LoginScreen(
                     formState = authForm,
                     serverUrl = serverUrl,
@@ -163,6 +164,9 @@ private fun ShengxinRoot(
                     onClearError = viewModel::clearAuthError,
                     onCheckServer = viewModel::checkServerHealth,
                     onSaveServerUrl = viewModel::saveServerUrl,
+                    reauthAccount = expiredAccount,
+                    pendingUploadCount = pendingSyncInfo.pendingItemCount,
+                    onSwitchAccount = viewModel::switchAccountFromReauth,
                 )
             }
 
@@ -206,7 +210,7 @@ private fun ShengxinRoot(
                     onSelectItem = { itemId -> viewModel.openItemDetail(itemId) },
                     syncStatus = syncStatus,
                     pendingSyncInfo = pendingSyncInfo,
-                    isAuthenticatedFamily = session?.family != null,
+                    isAuthenticatedFamily = session?.let { it.hasValidToken && it.family != null } == true,
                     onRetrySync = viewModel::triggerManualSync,
                     onOpenFamilyInvite = viewModel::openFamilyInvite,
                     onOpenServerConfig = {
@@ -272,6 +276,9 @@ private fun ShengxinRoot(
                         focusToken = screen.focusToken,
                         onBack = { viewModel.openList() },
                         onSwitchSlot = { alt -> viewModel.switchProductSlot(alt) },
+                        onPromoteAlternateToPreferred = {
+                            viewModel.promoteAlternateToPreferred(currentDetail.item.id)
+                        },
                         onEditItem = { viewModel.openEditItem(currentDetail.item.id) },
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
                         onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },

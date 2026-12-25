@@ -34,9 +34,12 @@ fun computeTopCenterSquareCrop(width: Int, height: Int): CropRect {
 }
 
 object ImageStorage {
+    const val SCREENSHOTS_DIR = "screenshots"
+    const val THUMBS_DIR = "thumbs"
+
     suspend fun importSharedImage(context: Context, uri: Uri): ImportedImage? = withContext(Dispatchers.IO) {
-        val shotsDir = File(context.filesDir, "screenshots").apply { mkdirs() }
-        val thumbsDir = File(context.filesDir, "thumbs").apply { mkdirs() }
+        val shotsDir = File(context.filesDir, SCREENSHOTS_DIR).apply { mkdirs() }
+        val thumbsDir = File(context.filesDir, THUMBS_DIR).apply { mkdirs() }
         val id = UUID.randomUUID().toString()
         val shotFile = File(shotsDir, "shot_$id.jpg")
 
@@ -97,5 +100,36 @@ object ImageStorage {
         val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
         if (rotated !== raw) raw.recycle()
         return rotated
+    }
+
+    fun clearAllLocalMedia(context: Context) {
+        val baseDir = context.applicationContext.filesDir
+        clearMediaDirectory(File(baseDir, SCREENSHOTS_DIR))
+        clearMediaDirectory(File(baseDir, THUMBS_DIR))
+    }
+
+    fun clearMediaPaths(paths: Collection<String>) {
+        if (paths.isEmpty()) return
+        val parentDirs = linkedSetOf<File>()
+        for (rawPath in paths) {
+            if (rawPath.isBlank()) continue
+            val file = File(rawPath)
+            val parent = file.parentFile ?: continue
+            if (parent.name == SCREENSHOTS_DIR || parent.name == THUMBS_DIR) {
+                runCatching { if (file.isFile) file.delete() }
+                parent.parentFile?.let { parentDirs.add(it) }
+            }
+        }
+        for (baseDir in parentDirs) {
+            clearMediaDirectory(File(baseDir, SCREENSHOTS_DIR))
+            clearMediaDirectory(File(baseDir, THUMBS_DIR))
+        }
+    }
+
+    private fun clearMediaDirectory(dir: File) {
+        if (!dir.exists() || !dir.isDirectory) return
+        dir.listFiles().orEmpty().forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
     }
 }

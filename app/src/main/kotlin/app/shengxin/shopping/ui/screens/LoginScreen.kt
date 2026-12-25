@@ -57,6 +57,7 @@ import androidx.compose.ui.window.Dialog
 import app.shengxin.shopping.sync.DEFAULT_SERVER_URL
 import app.shengxin.shopping.sync.normalizeServerUrl
 import app.shengxin.shopping.ui.ServerCheckState
+import app.shengxin.shopping.ui.components.PaperAlertBanner
 import app.shengxin.shopping.ui.components.PaperButton
 import app.shengxin.shopping.ui.components.PaperIconButton
 import app.shengxin.shopping.ui.theme.PaperTokens
@@ -86,14 +87,20 @@ fun LoginScreen(
     onCheckServer: (String?) -> Unit,
     onSaveServerUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
+    reauthAccount: String? = null,
+    pendingUploadCount: Int = 0,
+    onSwitchAccount: () -> Unit = {},
 ) {
-    var account by remember { mutableStateOf("") }
+    val isReauthMode = !reauthAccount.isNullOrBlank()
+    var account by remember { mutableStateOf(reauthAccount.orEmpty()) }
+    var wasReauth by remember { mutableStateOf(isReauthMode) }
     var nickname by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var localErrorTarget by remember { mutableStateOf<AuthErrorTarget?>(null) }
     var localErrorMessage by remember { mutableStateOf<String?>(null) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var showSwitchAccountDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onCheckServer(null)
@@ -108,11 +115,25 @@ fun LoginScreen(
         onClearError()
     }
 
+    LaunchedEffect(reauthAccount) {
+        if (!reauthAccount.isNullOrBlank()) {
+            account = reauthAccount
+            password = ""
+            clearAllErrors()
+            wasReauth = true
+        } else if (wasReauth) {
+            account = ""
+            password = ""
+            clearAllErrors()
+            wasReauth = false
+        }
+    }
+
     fun submit() {
         clearAllErrors()
-        val cleanAccount = account.trim()
+        val cleanAccount = (reauthAccount ?: account).trim()
         val cleanNickname = nickname.trim()
-        if (formState.isRegisterMode) {
+        if (!isReauthMode && formState.isRegisterMode) {
             if (!cleanAccount.matches(ACCOUNT_REGEX)) {
                 localErrorTarget = AuthErrorTarget.ACCOUNT
                 localErrorMessage = "账号需 3–32 位小写字母、数字或下划线"
@@ -171,34 +192,41 @@ fun LoginScreen(
                 color = PaperTokens.Foreground,
             )
 
-            // 登录 / 注册切换胶囊（对齐 U1-login.png）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(PaperTokens.Muted)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                AuthModeTab(
-                    label = "登录",
-                    selected = !formState.isRegisterMode,
-                    onClick = {
-                        clearAllErrors()
-                        onSwitchMode(false)
-                    },
-                    modifier = Modifier.weight(1f),
+            if (isReauthMode) {
+                PaperAlertBanner(
+                    message = "登录已失效，请重新登录",
+                    modifier = Modifier.padding(top = 28.dp),
                 )
-                AuthModeTab(
-                    label = "注册",
-                    selected = formState.isRegisterMode,
-                    onClick = {
-                        clearAllErrors()
-                        onSwitchMode(true)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+            } else {
+                // 登录 / 注册切换胶囊（对齐 U1-login.png）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(PaperTokens.Muted)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    AuthModeTab(
+                        label = "登录",
+                        selected = !formState.isRegisterMode,
+                        onClick = {
+                            clearAllErrors()
+                            onSwitchMode(false)
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    AuthModeTab(
+                        label = "注册",
+                        selected = formState.isRegisterMode,
+                        onClick = {
+                            clearAllErrors()
+                            onSwitchMode(true)
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
 
             Column(
@@ -209,12 +237,15 @@ fun LoginScreen(
             ) {
                 AuthInputField(
                     label = "账号",
-                    value = account,
+                    value = reauthAccount ?: account,
                     onValueChange = {
-                        account = it
-                        clearAllErrors()
+                        if (!isReauthMode) {
+                            account = it
+                            clearAllErrors()
+                        }
                     },
-                    placeholder = if (formState.isRegisterMode) "小写字母、数字或下划线" else "",
+                    placeholder = if (!isReauthMode && formState.isRegisterMode) "小写字母、数字或下划线" else "",
+                    readOnly = isReauthMode,
                     isError = effectiveTarget == AuthErrorTarget.ACCOUNT && effectiveError != null,
                     errorMessage = if (effectiveTarget == AuthErrorTarget.ACCOUNT) effectiveError else null,
                     keyboardOptions = KeyboardOptions(
@@ -223,7 +254,7 @@ fun LoginScreen(
                     ),
                 )
 
-                if (formState.isRegisterMode) {
+                if (!isReauthMode && formState.isRegisterMode) {
                     AuthInputField(
                         label = "昵称",
                         value = nickname,
@@ -247,7 +278,7 @@ fun LoginScreen(
                         password = it
                         clearAllErrors()
                     },
-                    placeholder = if (formState.isRegisterMode) "至少 8 位" else "",
+                    placeholder = if (!isReauthMode && formState.isRegisterMode) "至少 8 位" else "",
                     isPassword = true,
                     showPassword = showPassword,
                     onTogglePassword = { showPassword = !showPassword },
@@ -271,9 +302,9 @@ fun LoginScreen(
                 ) {
                     Text(
                         text = when {
-                            formState.isSubmitting && formState.isRegisterMode -> "注册中…"
+                            formState.isSubmitting && !isReauthMode && formState.isRegisterMode -> "注册中…"
                             formState.isSubmitting -> "登录中…"
-                            formState.isRegisterMode -> "注册"
+                            !isReauthMode && formState.isRegisterMode -> "注册"
                             else -> "登录"
                         },
                         fontFamily = PaperTokens.UiFont,
@@ -281,6 +312,36 @@ fun LoginScreen(
                         fontSize = 15.sp,
                         color = PaperTokens.PrimaryForeground,
                     )
+                }
+
+                if (isReauthMode) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                                .clickable(enabled = !formState.isSubmitting, role = Role.Button) {
+                                    if (pendingUploadCount > 0) {
+                                        showSwitchAccountDialog = true
+                                    } else {
+                                        onSwitchAccount()
+                                    }
+                                }
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "换账号",
+                                fontFamily = PaperTokens.UiFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                                color = PaperTokens.MutedForeground,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -299,6 +360,17 @@ fun LoginScreen(
         }
     }
 
+    if (showSwitchAccountDialog) {
+        SwitchAccountConfirmDialog(
+            pendingUploadCount = pendingUploadCount,
+            onDismiss = { showSwitchAccountDialog = false },
+            onConfirm = {
+                showSwitchAccountDialog = false
+                onSwitchAccount()
+            },
+        )
+    }
+
     if (showServerDialog) {
         ServerConfigDialog(
             currentUrl = serverUrl,
@@ -310,6 +382,76 @@ fun LoginScreen(
                 showServerDialog = false
             },
         )
+    }
+}
+
+@Composable
+private fun SwitchAccountConfirmDialog(
+    pendingUploadCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(PaperTokens.RadiusXl))
+                .background(PaperTokens.Background)
+                .border(1.dp, PaperTokens.Border, RoundedCornerShape(PaperTokens.RadiusXl))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = "确认换账号",
+                fontFamily = PaperTokens.DisplayFont,
+                fontSize = 22.sp,
+                color = PaperTokens.Foreground,
+            )
+            Text(
+                text = "还有 ${pendingUploadCount} 项没上传，换账号会删除",
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = PaperTokens.Foreground,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PaperButton(
+                    onClick = onDismiss,
+                    primary = false,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "取消",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = PaperTokens.Foreground,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                        .background(PaperTokens.Destructive)
+                        .clickable(role = Role.Button, onClick = onConfirm),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "换账号",
+                        fontFamily = PaperTokens.UiFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = PaperTokens.PrimaryForeground,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -354,6 +496,7 @@ private fun AuthInputField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = "",
+    readOnly: Boolean = false,
     isPassword: Boolean = false,
     showPassword: Boolean = false,
     onTogglePassword: (() -> Unit)? = null,
@@ -363,15 +506,16 @@ private fun AuthInputField(
     keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val showFocused = focused && !readOnly
     val shape = RoundedCornerShape(PaperTokens.RadiusMd)
     val borderColor = when {
         isError -> PaperTokens.Destructive
-        focused -> PaperTokens.Ring
+        showFocused -> PaperTokens.Ring
         else -> PaperTokens.Input
     }
     val haloColor = when {
         isError -> PaperTokens.Destructive.copy(alpha = 0.18f)
-        focused -> PaperTokens.Ring.copy(alpha = 0.20f)
+        showFocused -> PaperTokens.Ring.copy(alpha = 0.20f)
         else -> Color.Transparent
     }
 
@@ -391,7 +535,7 @@ private fun AuthInputField(
                 .fillMaxWidth()
                 .height(48.dp)
                 .drawBehind {
-                    if (isError || focused) {
+                    if (isError || showFocused) {
                         val spread = 3.dp.toPx()
                         val radius = (PaperTokens.RadiusMd + 2.dp).toPx()
                         drawRoundRect(
@@ -403,9 +547,9 @@ private fun AuthInputField(
                     }
                 }
                 .clip(shape)
-                .background(PaperTokens.Card)
+                .background(if (readOnly) PaperTokens.Muted else PaperTokens.Card)
                 .border(
-                    width = if (isError || focused) 1.5.dp else 1.dp,
+                    width = if (isError || showFocused) 1.5.dp else 1.dp,
                     color = borderColor,
                     shape = shape,
                 )
@@ -429,6 +573,8 @@ private fun AuthInputField(
                     BasicTextField(
                         value = value,
                         onValueChange = onValueChange,
+                        enabled = !readOnly,
+                        readOnly = readOnly,
                         singleLine = true,
                         visualTransformation = if (isPassword && !showPassword) {
                             PasswordVisualTransformation()
@@ -438,7 +584,7 @@ private fun AuthInputField(
                         textStyle = TextStyle(
                             fontFamily = PaperTokens.UiFont,
                             fontSize = 15.sp,
-                            color = PaperTokens.Foreground,
+                            color = if (readOnly) PaperTokens.MutedForeground else PaperTokens.Foreground,
                         ),
                         cursorBrush = SolidColor(PaperTokens.Ring),
                         keyboardOptions = keyboardOptions,
@@ -446,6 +592,14 @@ private fun AuthInputField(
                         modifier = Modifier
                             .fillMaxWidth()
                             .onFocusChanged { focused = it.isFocused },
+                    )
+                }
+                if (readOnly) {
+                    Text(
+                        text = "已锁定",
+                        fontFamily = PaperTokens.UiFont,
+                        fontSize = 12.sp,
+                        color = PaperTokens.Faint,
                     )
                 }
                 if (isPassword && onTogglePassword != null) {

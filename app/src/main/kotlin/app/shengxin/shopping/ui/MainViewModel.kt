@@ -162,14 +162,15 @@ class MainViewModel internal constructor(
         if (syncManager != null) {
             viewModelScope.launch {
                 syncManager.status.collect { st ->
-                    if (st.sessionExpired && _uiState.value.screen !is AppScreen.Login) {
-                        val hadFamily = syncManager.sessionStore.session.value?.family != null
-                        syncManager.logout(clearLocalData = hadFamily)
+                    val currentSession = syncManager.sessionStore.session.value
+                    if ((st.sessionExpired || currentSession?.reauthRequired == true) &&
+                        _uiState.value.screen !is AppScreen.Login
+                    ) {
+                        // R1：收到 401 时不清本机数据、不清待推送队列和游标，只暂停同步并进登录页
                         detailRequest.value = null
                         _joinFamilyState.value = JoinFamilyUiState()
-                        _authForm.value = AuthFormState()
+                        _authForm.value = AuthFormState(isRegisterMode = false)
                         _uiState.update { it.copy(screen = AppScreen.Login, pendingShare = null) }
-                        showToast("登录已失效，请重新登录")
                     }
                 }
             }
@@ -225,7 +226,8 @@ class MainViewModel internal constructor(
         manager.sessionStore.setServerUrl(normalizedUrl)
         showToast("已保存服务器地址")
         checkServerHealth(normalizedUrl)
-        if (manager.sessionStore.session.value?.family != null) {
+        val currentSession = manager.sessionStore.session.value
+        if (currentSession != null && currentSession.hasValidToken && currentSession.family != null) {
             manager.disconnectWebSocket(cancelReconnect = true)
             manager.onForeground()
         }
@@ -494,6 +496,24 @@ class MainViewModel internal constructor(
         }
     }
 
+    /**
+     * R1：登录失效页点击「换账号」并确认后，按主动退出处理（清会话与本机数据）。
+     */
+    fun switchAccountFromReauth() {
+        val manager = syncManager ?: return
+        viewModelScope.launch {
+            val hadFamily = manager.sessionStore.session.value?.family != null
+            val hasPending = repository.getAllOutbox().isNotEmpty()
+            manager.logout(clearLocalData = hadFamily || hasPending)
+            detailRequest.value = null
+            deferredShare = null
+            _joinFamilyState.value = JoinFamilyUiState()
+            _authForm.value = AuthFormState()
+            _uiState.update { it.copy(screen = AppScreen.Login, pendingShare = null) }
+            showToast("已切换账号")
+        }
+    }
+
     private fun enterListOrDeferredShare() {
         val stashed = deferredShare
         deferredShare = null
@@ -544,15 +564,40 @@ class MainViewModel internal constructor(
         }
     }
 
+    /**
+     * R3：将备用商品设为首选，互换 Item 的 preferredProductId 与 alternateProductId，
+     * 完成后切到「首选」页签查看刚提升的商品，各自草稿留在原商品上。
+     */
+    fun promoteAlternateToPreferred(itemId: String) {
+        viewModelScope.launch {
+            val swapped = draftMutex.withLock {
+                repository.swapPreferredAndAlternate(itemId)
+            }
+            if (swapped != null) {
+                detailRequest.value = itemId to false
+                _uiState.update { state ->
+                    val current = state.screen as? AppScreen.ItemDetail
+                    if (current != null && current.itemId == itemId) {
+                        state.copy(screen = current.copy(useAlternate = false))
+                    } else {
+                        state
+                    }
+                }
+                showToast("已设为首选")
+            }
+        }
+    }
+
     fun openQaRoute(route: QaScreenRoute) {
         detailRequest.value = null
         _uiState.update { it.copy(screen = AppScreen.QaPreview(route), pendingShare = null) }
     }
 
     fun handleShare(payload: SharePayload) {
-        if (syncManager != null && syncManager.sessionStore.session.value?.family == null) {
+        val currentSession = syncManager?.sessionStore?.session?.value
+        if (syncManager != null && (currentSession == null || !currentSession.hasValidToken || currentSession.family == null)) {
             deferredShare = payload
-            showToast("请先登录并加入家庭")
+            showToast(if (currentSession?.reauthRequired == true) "登录已失效，请重新登录" else "请先登录并加入家庭")
             return
         }
         when (payload) {
@@ -900,7 +945,7 @@ class MainViewModel internal constructor(
             if (syncManager == null) return AppScreen.ItemList
             val session = syncManager.sessionStore.session.value
             return when {
-                session == null -> AppScreen.Login
+                session == null || !session.hasValidToken -> AppScreen.Login
                 session.family == null -> AppScreen.JoinFamily
                 else -> AppScreen.ItemList
             }

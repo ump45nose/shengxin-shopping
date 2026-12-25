@@ -109,6 +109,7 @@ fun ItemDetailScreen(
     isQaMode: Boolean = false,
     onBack: () -> Unit,
     onSwitchSlot: (Boolean) -> Unit,
+    onPromoteAlternateToPreferred: () -> Unit = {},
     onEditItem: () -> Unit,
     onDeleteItem: () -> Unit,
     onCopyLink: (String) -> Unit,
@@ -175,6 +176,7 @@ fun ItemDetailScreen(
     var confirmingPrevQuoteId by remember(baseKey) { mutableStateOf<String?>(null) }
     var lastAppliedDraftTs by remember(baseKey) { mutableStateOf(activeDraft?.createdAt?.toEpochMilli()) }
     var lastAppliedQuoteId by remember(baseKey) { mutableStateOf(formalQuote?.id) }
+    var lastActiveProductId by remember(baseKey) { mutableStateOf(detail.activeProduct?.id) }
     val fallbackTime = remember(baseKey) { Instant.now() }
 
     fun syncFieldsFromQuote(quote: Quote?) {
@@ -213,7 +215,25 @@ fun ItemDetailScreen(
         suspiciousSpecs = draft.suspiciousSpecFields
     }
 
-    LaunchedEffect(activeDraft?.createdAt, formalQuote?.id) {
+    LaunchedEffect(detail.activeProduct?.id, activeDraft?.createdAt, formalQuote?.id) {
+        val currentProductId = detail.activeProduct?.id
+        if (lastActiveProductId != currentProductId) {
+            val createdFromEmpty = lastActiveProductId == null && currentProductId != null
+            lastActiveProductId = currentProductId
+            if (!createdFromEmpty) {
+                editingDraftActive = false
+                discardingDraft = false
+                confirmingPrevQuoteId = null
+                lastAppliedDraftTs = activeDraft?.createdAt?.toEpochMilli()
+                lastAppliedQuoteId = formalQuote?.id
+                if (activeDraft != null) {
+                    syncFieldsFromDraft(activeDraft)
+                } else {
+                    syncFieldsFromQuote(formalQuote)
+                }
+                return@LaunchedEffect
+            }
+        }
         if (discardingDraft && activeDraft == null) {
             discardingDraft = false
         }
@@ -494,17 +514,35 @@ fun ItemDetailScreen(
                     }
                 }
 
-                // 首选 / 备用 胶囊 + 证据状态汇总
+                // 首选 / 备用 胶囊 + 设为首选（查看备用时）+ 证据状态汇总
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     SlotCapsule(
                         useAlternate = useAlternate,
                         onSelect = onSwitchSlot,
                     )
+                    if (useAlternate) {
+                        PaperButton(
+                            onClick = onPromoteAlternateToPreferred,
+                            primary = false,
+                            enabled = !isQaMode && detail.alternateProduct != null,
+                            height = 34.dp,
+                            horizontalPadding = 12.dp,
+                        ) {
+                            Text(
+                                text = "设为首选",
+                                fontFamily = PaperTokens.UiFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = PaperTokens.Primary,
+                            )
+                        }
+                    }
                     Spacer(Modifier.weight(1f))
                     EvidenceBadge(summary = detail.evidenceSummary)
                 }

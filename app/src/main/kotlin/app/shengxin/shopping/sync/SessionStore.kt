@@ -44,10 +44,15 @@ data class AuthSession(
     val user: UserInfo,
     val family: FamilyInfo?,
     val cachedInvite: InviteInfo? = null,
+    val reauthRequired: Boolean = false,
+    val sessionEpoch: String? = null,
 ) {
+    val hasValidToken: Boolean
+        get() = !reauthRequired && token.isNotBlank()
+
     // 禁止 token 意外出现在日志或错误堆栈中
     override fun toString(): String =
-        "AuthSession(token=***, user=${user.account}, family=${family?.id})"
+        "AuthSession(token=***, user=${user.account}, family=${family?.id}, reauthRequired=$reauthRequired)"
 }
 
 interface SessionStore {
@@ -58,6 +63,7 @@ interface SessionStore {
     fun saveSession(session: AuthSession)
     fun updateFamily(family: FamilyInfo?)
     fun updateCachedInvite(invite: InviteInfo?)
+    fun markSessionExpired()
     fun clearSession()
 }
 
@@ -85,6 +91,12 @@ class InMemorySessionStore(
 
     override fun updateCachedInvite(invite: InviteInfo?) {
         _session.value = _session.value?.copy(cachedInvite = invite)
+    }
+
+    override fun markSessionExpired() {
+        val current = _session.value ?: return
+        if (current.reauthRequired && current.token.isEmpty()) return
+        _session.value = current.copy(token = "", reauthRequired = true)
     }
 
     override fun clearSession() {
@@ -125,6 +137,12 @@ class EncryptedSessionStore(context: Context) : SessionStore {
         saveSession(current.copy(cachedInvite = invite))
     }
 
+    override fun markSessionExpired() {
+        val current = _session.value ?: return
+        if (current.reauthRequired && current.token.isEmpty()) return
+        saveSession(current.copy(token = "", reauthRequired = true))
+    }
+
     override fun clearSession() {
         prefs.edit().remove(KEY_SESSION_JSON).apply()
         _session.value = null
@@ -134,7 +152,7 @@ class EncryptedSessionStore(context: Context) : SessionStore {
         val raw = prefs.getString(KEY_SESSION_JSON, null) ?: return null
         return runCatching { gson.fromJson(raw, AuthSession::class.java) }
             .getOrNull()
-            ?.takeIf { it.token.isNotBlank() && it.user.id.isNotBlank() }
+            ?.takeIf { it.user.id.isNotBlank() && (it.token.isNotBlank() || it.reauthRequired) }
     }
 
     companion object {

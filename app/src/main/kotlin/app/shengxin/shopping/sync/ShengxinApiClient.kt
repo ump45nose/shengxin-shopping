@@ -6,14 +6,20 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -287,9 +293,9 @@ class ShengxinApiClient(
         return httpClient.newWebSocket(request, listener)
     }
 
-    private fun executeJson(request: Request): JsonObject {
+    private suspend fun executeJson(request: Request): JsonObject {
         val response = try {
-            httpClient.newCall(request).execute()
+            httpClient.newCall(request).awaitResponse()
         } catch (e: IOException) {
             throw NetworkException(friendlyNetworkError(e), e)
         }
@@ -307,9 +313,9 @@ class ShengxinApiClient(
         }
     }
 
-    private fun executeNoContent(request: Request) {
+    private suspend fun executeNoContent(request: Request) {
         val response = try {
-            httpClient.newCall(request).execute()
+            httpClient.newCall(request).awaitResponse()
         } catch (e: IOException) {
             throw NetworkException(friendlyNetworkError(e), e)
         }
@@ -319,6 +325,29 @@ class ShengxinApiClient(
                 throw parseApiError(res.code, raw)
             }
         }
+    }
+
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { cancel() }
+        }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response) { _, res, _ ->
+                        res.close()
+                    }
+                } else {
+                    response.close()
+                }
+            }
+        })
     }
 
     private fun parseApiError(code: Int, raw: String): ApiException {

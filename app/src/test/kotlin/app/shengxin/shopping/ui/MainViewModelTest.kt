@@ -451,4 +451,81 @@ class MainViewModelTest {
         assertEquals(2400L, altFinal.latestQuote?.priceFen)
         assertEquals(false, repository.observeItemSummaries().first().single().hasPendingDraft)
     }
+
+    @Test
+    fun promoteAlternateToPreferredSwapsSlotsSwitchesTabToPreferredAndKeepsDrafts() = runTest(testDispatcher) {
+        val item = repository.createItem(
+            name = "维达抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val originalPref = repository.ensureProductForSlot(item.id, useAlternate = false)!!
+        val originalAlt = repository.ensureProductForSlot(item.id, useAlternate = true)!!
+
+        repository.saveQuote(
+            itemId = item.id,
+            productId = originalPref.id,
+            priceFen = 6000L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        repository.saveQuote(
+            itemId = item.id,
+            productId = originalAlt.id,
+            priceFen = 2100L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = originalPref.id,
+            priceFen = 1900L,
+            priceSuspicious = false,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            suspiciousSpecFields = emptyMap(),
+            store = "拼多多",
+            link = null,
+            screenshotPath = null,
+        )
+        repository.upsertDraftForEdit(
+            itemId = item.id,
+            productId = originalAlt.id,
+            priceFen = 500L,
+            priceSuspicious = false,
+            spec = Spec(),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+
+        viewModel.openItemDetail(item.id, useAlternate = true)
+        viewModel.promoteAlternateToPreferred(item.id)
+        advanceUntilIdle()
+
+        val screen = viewModel.uiState.value.screen as AppScreen.ItemDetail
+        assertEquals(item.id, screen.itemId)
+        assertEquals(false, screen.useAlternate)
+
+        val prefAfter = repository.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altAfter = repository.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(originalAlt.id, prefAfter.item.preferredProductId)
+        assertEquals(originalPref.id, prefAfter.item.alternateProductId)
+        assertEquals(originalAlt.id, prefAfter.activeProduct?.id)
+        assertEquals(2100L, prefAfter.latestQuote?.priceFen)
+        assertEquals(500L, prefAfter.pendingDraft?.priceFen)
+
+        assertEquals(originalPref.id, altAfter.activeProduct?.id)
+        assertEquals(6000L, altAfter.latestQuote?.priceFen)
+        assertEquals(1900L, altAfter.pendingDraft?.priceFen)
+    }
 }

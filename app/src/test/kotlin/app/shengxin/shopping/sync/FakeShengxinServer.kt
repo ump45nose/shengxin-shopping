@@ -101,6 +101,10 @@ class FakeShengxinServer {
         families[familyId]?.seq ?: 0L
     }
 
+    fun revokeToken(token: String) = synchronized(lock) {
+        tokens.remove(token)
+    }
+
     private fun handle(request: RecordedRequest): MockResponse {
         val rawPath = request.path ?: return jsonError(404, "not_found", "路径不存在")
         val path = rawPath.substringBefore('?')
@@ -313,8 +317,11 @@ class FakeShengxinServer {
                 val key = table to id
                 val existing = fam.records[key]
                 val (applied, seq) = when {
-                    existing != null && existing.clientModifiedAt == modAt -> {
-                        // 重复推送不分配新序号，返回原序号
+                    existing != null &&
+                        existing.clientModifiedAt == modAt &&
+                        existing.deleted == deleted &&
+                        existing.data == data -> {
+                        // 同时间同内容重复推送不分配新序号，返回原序号
                         true to existing.serverSeq
                     }
                     existing != null && existing.clientModifiedAt > modAt -> {

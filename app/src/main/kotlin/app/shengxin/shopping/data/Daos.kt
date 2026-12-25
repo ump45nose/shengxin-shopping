@@ -11,11 +11,20 @@ interface ItemDao {
     @Query("SELECT * FROM items WHERE deleted = 0 ORDER BY clientModifiedAt DESC")
     fun observeActive(): Flow<List<ItemEntity>>
 
+    @Query("SELECT * FROM items WHERE familyId = :familyId AND deleted = 0 ORDER BY clientModifiedAt DESC")
+    fun observeActiveByFamily(familyId: String): Flow<List<ItemEntity>>
+
     @Query("SELECT * FROM items WHERE id = :id AND deleted = 0 LIMIT 1")
     fun observeById(id: String): Flow<ItemEntity?>
 
+    @Query("SELECT * FROM items WHERE id = :id AND familyId = :familyId AND deleted = 0 LIMIT 1")
+    fun observeByIdAndFamily(id: String, familyId: String): Flow<ItemEntity?>
+
     @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ItemEntity?
+
+    @Query("SELECT * FROM items WHERE id = :id AND familyId = :familyId LIMIT 1")
+    suspend fun getByIdAndFamily(id: String, familyId: String): ItemEntity?
 
     @Query("SELECT * FROM items WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<ItemEntity>
@@ -35,11 +44,20 @@ interface ProductDao {
     @Query("SELECT * FROM products WHERE deleted = 0")
     fun observeActive(): Flow<List<ProductEntity>>
 
+    @Query("SELECT * FROM products WHERE familyId = :familyId AND deleted = 0")
+    fun observeActiveByFamily(familyId: String): Flow<List<ProductEntity>>
+
     @Query("SELECT * FROM products WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ProductEntity?
 
+    @Query("SELECT * FROM products WHERE id = :id AND familyId = :familyId LIMIT 1")
+    suspend fun getByIdAndFamily(id: String, familyId: String): ProductEntity?
+
     @Query("SELECT * FROM products WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<ProductEntity>
+
+    @Query("SELECT image FROM products WHERE image IS NOT NULL")
+    suspend fun getAllImagePaths(): List<String>
 
     @Query("UPDATE products SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
     suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
@@ -56,14 +74,23 @@ interface QuoteDao {
     @Query("SELECT * FROM quotes WHERE deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC")
     fun observeActive(): Flow<List<QuoteEntity>>
 
+    @Query("SELECT * FROM quotes WHERE familyId = :familyId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC")
+    fun observeActiveByFamily(familyId: String): Flow<List<QuoteEntity>>
+
     @Query("SELECT * FROM quotes WHERE itemId = :itemId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC")
     fun observeByItem(itemId: String): Flow<List<QuoteEntity>>
+
+    @Query("SELECT * FROM quotes WHERE itemId = :itemId AND familyId = :familyId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC")
+    fun observeByItemAndFamily(itemId: String, familyId: String): Flow<List<QuoteEntity>>
 
     @Query("SELECT * FROM quotes WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): QuoteEntity?
 
     @Query("SELECT * FROM quotes WHERE itemId = :itemId AND productId = :productId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC LIMIT 1")
     suspend fun getLatestByItemAndProduct(itemId: String, productId: String): QuoteEntity?
+
+    @Query("SELECT * FROM quotes WHERE itemId = :itemId AND productId = :productId AND familyId = :familyId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC LIMIT 1")
+    suspend fun getLatestByItemAndProductAndFamily(itemId: String, productId: String, familyId: String): QuoteEntity?
 
     @Query("SELECT * FROM quotes WHERE familyId = :familyId")
     suspend fun getAllByFamilyId(familyId: String): List<QuoteEntity>
@@ -83,8 +110,14 @@ interface EvidenceDao {
     @Query("SELECT * FROM evidence WHERE deleted = 0")
     fun observeActive(): Flow<List<EvidenceEntity>>
 
+    @Query("SELECT * FROM evidence WHERE familyId = :familyId AND deleted = 0")
+    fun observeActiveByFamily(familyId: String): Flow<List<EvidenceEntity>>
+
     @Query("SELECT * FROM evidence WHERE productId = :productId AND deleted = 0")
     fun observeByProduct(productId: String): Flow<List<EvidenceEntity>>
+
+    @Query("SELECT * FROM evidence WHERE productId = :productId AND familyId = :familyId AND deleted = 0")
+    fun observeByProductAndFamily(productId: String, familyId: String): Flow<List<EvidenceEntity>>
 
     @Query("SELECT * FROM evidence WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): EvidenceEntity?
@@ -107,8 +140,14 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchases WHERE deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
     fun observeActive(): Flow<List<PurchaseEntity>>
 
+    @Query("SELECT * FROM purchases WHERE familyId = :familyId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
+    fun observeActiveByFamily(familyId: String): Flow<List<PurchaseEntity>>
+
     @Query("SELECT * FROM purchases WHERE itemId = :itemId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
     fun observeByItem(itemId: String): Flow<List<PurchaseEntity>>
+
+    @Query("SELECT * FROM purchases WHERE itemId = :itemId AND familyId = :familyId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
+    fun observeByItemAndFamily(itemId: String, familyId: String): Flow<List<PurchaseEntity>>
 
     @Query("SELECT * FROM purchases WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): PurchaseEntity?
@@ -131,6 +170,9 @@ interface LocalQuoteMediaDao {
     @Query("SELECT * FROM local_quote_media")
     fun observeAll(): Flow<List<LocalQuoteMediaEntity>>
 
+    @Query("SELECT screenshotPath FROM local_quote_media WHERE screenshotPath IS NOT NULL")
+    suspend fun getAllScreenshotPaths(): List<String>
+
     @Query("SELECT * FROM local_quote_media WHERE quoteId = :quoteId LIMIT 1")
     suspend fun getByQuoteId(quoteId: String): LocalQuoteMediaEntity?
 
@@ -145,6 +187,9 @@ interface LocalQuoteMediaDao {
 interface LocalQuoteDraftDao {
     @Query("SELECT * FROM local_quote_drafts")
     fun observeAll(): Flow<List<LocalQuoteDraftEntity>>
+
+    @Query("SELECT * FROM local_quote_drafts")
+    suspend fun getAll(): List<LocalQuoteDraftEntity>
 
     @Query("SELECT * FROM local_quote_drafts WHERE itemId = :itemId")
     fun observeByItem(itemId: String): Flow<List<LocalQuoteDraftEntity>>
@@ -196,6 +241,9 @@ interface SyncMetadataDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(entity: SyncMetadataEntity)
+
+    @Query("DELETE FROM sync_metadata WHERE `key` = :key")
+    suspend fun delete(key: String)
 
     @Query("DELETE FROM sync_metadata")
     suspend fun deleteAll()

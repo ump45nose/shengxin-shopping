@@ -348,7 +348,8 @@ class DatabaseMigrationTest {
             .build()
 
         try {
-            val repo = ShengxinRepository(migratedDb)
+            var currentFamily = LOCAL_FAMILY_ID
+            val repo = ShengxinRepository(migratedDb) { currentFamily to "小林" }
             val prefDetail = repo.observeItemDetail("item-v4", useAlternate = false).first()
             val altDetail = repo.observeItemDetail("item-v4", useAlternate = true).first()
             assertNotNull(prefDetail)
@@ -370,6 +371,9 @@ class DatabaseMigrationTest {
             assertEquals(6, outbox.size)
             assertEquals("fam-99", migratedDb.itemDao().getById("item-v4")?.familyId)
             assertEquals("小林", migratedDb.itemDao().getById("item-v4")?.updatedBy)
+            // 归入 fam-99 后，local 视角不再看到该家庭的数据（R2 家庭隔离）
+            assertNull(repo.observeItemDetail("item-v4", useAlternate = false).first())
+            currentFamily = "fam-99"
             assertEquals(1800L, repo.observeItemDetail("item-v4", useAlternate = false).first()?.pendingDraft?.priceFen)
             assertEquals(2200L, repo.observeItemDetail("item-v4", useAlternate = true).first()?.pendingDraft?.priceFen)
         } finally {

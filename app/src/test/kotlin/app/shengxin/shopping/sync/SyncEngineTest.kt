@@ -1,6 +1,8 @@
 package app.shengxin.shopping.sync
 
+import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
@@ -11,27 +13,39 @@ import app.shengxin.core.EvidenceSource
 import app.shengxin.core.EvidenceStatus
 import app.shengxin.core.Purchase
 import app.shengxin.core.Spec
+import app.shengxin.core.Verdict
+import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.LOCAL_FAMILY_ID
 import app.shengxin.shopping.data.LOCAL_NICKNAME
 import app.shengxin.shopping.data.ShengxinDatabase
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.toCore
 import app.shengxin.shopping.data.toEntity
+import app.shengxin.shopping.ui.AppScreen
+import app.shengxin.shopping.ui.MainViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Before
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.File
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -77,6 +91,8 @@ class SyncEngineTest {
     private fun createDevice(
         pullPageLimit: Int = 200,
         pushBaseBackoffMs: Long = 60_000L,
+        customApiClient: ShengxinApiClient = apiClient,
+        onClearLocalMedia: (() -> Unit)? = null,
     ): TestDevice {
         val db = Room.inMemoryDatabaseBuilder(context, ShengxinDatabase::class.java)
             .allowMainThreadQueries()
@@ -84,16 +100,20 @@ class SyncEngineTest {
         openDbs.add(db)
         val store = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
         val network = FakeNetworkMonitor(initialOnline = true)
-        val repo = ShengxinRepository(db) {
-            val s = store.session.value
-            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
-        }
+        val repo = ShengxinRepository(
+            db = db,
+            identityProvider = {
+                val s = store.session.value
+                (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+            },
+            onClearLocalMedia = onClearLocalMedia,
+        )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         openScopes.add(scope)
         val sync = SyncManager(
             sessionStore = store,
             repository = repo,
-            apiClient = apiClient,
+            apiClient = customApiClient,
             networkMonitor = network,
             scope = scope,
             pushBaseBackoffMs = pushBaseBackoffMs,
@@ -651,12 +671,428 @@ class SyncEngineTest {
         assertEquals(purchase, decodedPur)
     }
 
+    @Test
+    fun c5_1_tokenExpiredPreservesOfflineDataOutboxCursorAndUploadsAfterSameAccountRelogin() = runBlocking {
+        val dev = createDevice()
+        val session = dev.sync.register("alice", "password123", "小林")
+        val family = dev.sync.createFamily("小林家")
+        dev.repo.createItem("基线抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, BigDecimal("1.50"), null)
+        assertTrue(dev.sync.syncNow())
+        val seqBeforeOffline = dev.repo.getLastServerSeq()
+        assertTrue(seqBeforeOffline >= 2L)
+
+        // 断网新建记录
+        dev.network.setOnline(false)
+        val offlineItem = dev.repo.createItem("OnlyOffline", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, BigDecimal("1.20"), null)
+        assertEquals(2, dev.repo.getAllOutbox().size)
+        assertTrue(dev.repo.observeItemSummaries().first().any { it.item.id == offlineItem.id })
+
+        // 服务端使旧 token 失效（模拟 401 / token 过期），恢复联网触发同步
+        fakeServer.revokeToken(session.token)
+        dev.network.setOnline(true)
+        assertFalse(dev.sync.syncNow())
+
+        // R1：收到 401 后不清本机数据、不清待推送队列和游标，只暂停同步并标记待重新登录
+        assertTrue(dev.sync.status.value.sessionExpired)
+        val expiredSession = dev.store.session.value
+        assertNotNull(expiredSession)
+        assertTrue(expiredSession.reauthRequired)
+        assertEquals("", expiredSession.token)
+        assertEquals("alice", expiredSession.user.account)
+        assertEquals(family.id, expiredSession.family?.id)
+        assertTrue(dev.repo.observeItemSummaries().first().any { it.item.id == offlineItem.id })
+        assertEquals(2, dev.repo.getAllOutbox().size)
+        assertEquals(seqBeforeOffline, dev.repo.getLastServerSeq())
+
+        // 原账号重新登录后（同一 userId 和 familyId），记录仍在并接着上传到服务器
+        val relogged = dev.sync.login("alice", "password123")
+        assertFalse(relogged.reauthRequired)
+        assertEquals(session.user.id, relogged.user.id)
+        assertEquals(family.id, relogged.family?.id)
+        waitUntil { !dev.sync.status.value.sessionExpired && dev.repo.getAllOutbox().isEmpty() }
+
+        assertTrue(dev.repo.observeItemSummaries().first().any { it.item.id == offlineItem.id })
+        assertTrue(fakeServer.getFamilyRecords(family.id).any { it.table == SyncTables.ITEMS && it.id == offlineItem.id })
+    }
+
+    @Test
+    fun c5_1_viewModelOn401EntersLockedLoginWithoutClearingAndSwitchAccountClearsAll() = runBlocking {
+        val dev = createDevice(onClearLocalMedia = { ImageStorage.clearAllLocalMedia(context) })
+        val app = context as Application
+        val session = dev.sync.register("alice", "password123", "小林")
+        dev.sync.createFamily("小林家")
+        assertTrue(dev.sync.syncNow())
+
+        val vm = MainViewModel(app, dev.repo, ocrEngine = null, syncManager = dev.sync)
+        assertEquals(AppScreen.ItemList, vm.uiState.value.screen)
+
+        // 离线新建并写入一张私有目录截图与缩略图
+        dev.network.setOnline(false)
+        val item = dev.repo.createItem("离线项", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        val shotsDir = File(context.filesDir, ImageStorage.SCREENSHOTS_DIR).apply { mkdirs() }
+        val thumbsDir = File(context.filesDir, ImageStorage.THUMBS_DIR).apply { mkdirs() }
+        val shotFile = File(shotsDir, "shot_r1_test.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val thumbFile = File(thumbsDir, "thumb_r1_test.jpg").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        dev.repo.saveQuote(
+            itemId = item.id,
+            productId = item.preferredProductId!!,
+            priceFen = 1900L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = shotFile.absolutePath,
+            croppedProductImagePath = thumbFile.absolutePath,
+        )
+
+        // 触发 401 -> ViewModel 进入登录页但保留全部本地数据与待推送队列
+        fakeServer.revokeToken(session.token)
+        dev.network.setOnline(true)
+        assertFalse(dev.sync.syncNow())
+        waitUntil { vm.uiState.value.screen is AppScreen.Login }
+
+        assertEquals(true, vm.session.value?.reauthRequired)
+        assertEquals("alice", vm.session.value?.user?.account)
+        assertTrue(dev.repo.observeItemSummaries().first().any { it.item.id == item.id })
+        assertTrue(dev.repo.getAllOutbox().isNotEmpty())
+        assertTrue(shotFile.exists())
+        assertTrue(thumbFile.exists())
+
+        // 重建 ViewModel（模拟杀进程重开）仍落在锁定登录页且数据未丢
+        val relaunchedVm = MainViewModel(app, dev.repo, ocrEngine = null, syncManager = dev.sync)
+        assertEquals(AppScreen.Login, relaunchedVm.uiState.value.screen)
+        assertEquals(true, relaunchedVm.session.value?.reauthRequired)
+
+        // 用户在确认弹窗后点击「换账号」-> 按主动退出处理，清会话、清库、清私有图片
+        relaunchedVm.switchAccountFromReauth()
+        waitUntil { relaunchedVm.uiState.value.toastMessage == "已切换账号" }
+        assertNull(dev.store.session.value)
+        assertTrue(dev.repo.getAllOutbox().isEmpty())
+        assertTrue(dev.repo.observeItemSummaries().first().isEmpty())
+        assertEquals(0L, dev.repo.getLastServerSeq())
+        assertFalse(shotFile.exists())
+        assertFalse(thumbFile.exists())
+    }
+
+    @Test
+    fun c5_2_delayedPullResponseAfterLogoutIsDiscardedAndNewFamilyStartsEmpty() = runBlocking {
+        val pullHeldLatch = CountDownLatch(1)
+        val releasePullLatch = CountDownLatch(1)
+        val holdNextPull = AtomicBoolean(false)
+
+        val interceptingHttp = ShengxinApiClient.defaultHttpClient().newBuilder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val response = chain.proceed(req)
+                if (req.url.encodedPath == "/api/v1/sync/pull" && holdNextPull.compareAndSet(true, false)) {
+                    pullHeldLatch.countDown()
+                    releasePullLatch.await(10, TimeUnit.SECONDS)
+                }
+                response
+            })
+            .build()
+
+        val devA = createDevice(customApiClient = ShengxinApiClient(interceptingHttp))
+        val devB = createDevice()
+
+        devA.sync.register("alice", "password123", "小林")
+        val family1 = devA.sync.createFamily("旧家庭")
+        val invite = devA.sync.createInvite()
+        devB.sync.register("bob", "password123", "爸爸")
+        devB.sync.joinFamily(invite.code)
+
+        // 先让旧家庭有一条私有图片记录，以及 B 在远端写入新记录 OldFamily
+        val shotsDir = File(context.filesDir, ImageStorage.SCREENSHOTS_DIR).apply { mkdirs() }
+        val thumbsDir = File(context.filesDir, ImageStorage.THUMBS_DIR).apply { mkdirs() }
+        val shotFile = File(shotsDir, "shot_c52.jpg").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+        val thumbFile = File(thumbsDir, "thumb_c52.jpg").apply { writeBytes(byteArrayOf(10, 11, 12)) }
+        val localBeforeLogout = devA.repo.createItem("旧家庭本机项", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        devA.repo.saveQuote(
+            itemId = localBeforeLogout.id,
+            productId = localBeforeLogout.preferredProductId!!,
+            priceFen = 1800L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = shotFile.absolutePath,
+            croppedProductImagePath = thumbFile.absolutePath,
+        )
+        assertTrue(devA.sync.syncNow())
+        val oldEpoch = devA.store.session.value!!.sessionEpoch!!
+
+        val oldFamilyRemote = devB.repo.createItem("OldFamily", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        assertTrue(devB.sync.syncNow())
+
+        // 发起拉取并让响应暂缓交付
+        holdNextPull.set(true)
+        val delayedPullJob = launch(Dispatchers.IO) {
+            devA.sync.pullOnly()
+        }
+        assertTrue(pullHeldLatch.await(5, TimeUnit.SECONDS), "Pull response should have been intercepted")
+
+        // 拉取仍在路上时主动退出
+        devA.sync.logout(clearLocalData = true)
+        assertNull(devA.store.session.value)
+        assertTrue(devA.repo.observeItemSummaries().first().isEmpty())
+        assertTrue(devA.db.itemDao().observeActive().first().isEmpty())
+        assertTrue(devA.repo.getAllOutbox().isEmpty())
+        assertEquals(0L, devA.repo.getLastServerSeq())
+        assertFalse(shotFile.exists(), "退出时应删除私有目录原图")
+        assertFalse(thumbFile.exists(), "退出时应删除私有目录缩略图")
+
+        // 放行延迟返回的拉取响应，本机库和游标必须仍为空
+        releasePullLatch.countDown()
+        delayedPullJob.join()
+        assertTrue(devA.db.itemDao().observeActive().first().isEmpty())
+        assertEquals(0L, devA.repo.getLastServerSeq())
+
+        // 再直接模拟旧会话代号绕过取消尝试写库：事务内核对会话代号必须丢弃
+        val stalePage = PullResponseDto(
+            changes = listOf(
+                SyncChangeDto(
+                    table = SyncTables.ITEMS,
+                    id = oldFamilyRemote.id,
+                    clientModifiedAt = System.currentTimeMillis(),
+                    deleted = false,
+                    data = SyncCodec.parseJsonObject(SyncCodec.encodeItemData(oldFamilyRemote.toEntity())),
+                    serverSeq = 99L,
+                    updatedBy = "爸爸",
+                )
+            ),
+            nextSince = 99L,
+            hasMore = false,
+        )
+        assertFalse(devA.repo.applyPulledPage(family1.id, stalePage, expectedSessionEpoch = oldEpoch))
+        assertTrue(devA.db.itemDao().observeActive().first().isEmpty())
+        assertEquals(0L, devA.repo.getLastServerSeq())
+
+        // 换新账号注册并建新家庭：清单必须为空
+        devA.sync.register("frank", "password123", "小张")
+        val family2 = devA.sync.createFamily("新家庭")
+        assertTrue(devA.sync.syncNow())
+        assertTrue(family2.id != family1.id)
+        assertTrue(devA.repo.observeItemSummaries().first().isEmpty())
+        assertTrue(devA.db.itemDao().observeActive().first().isEmpty())
+    }
+
+    @Test
+    fun c5_3_localQueriesReturnOnlyCurrentFamilyAndLocalWhenNotInFamily() = runBlocking {
+        val dev = createDevice()
+        // 未加入家庭（默认 local）建一项
+        val localItem = dev.repo.createItem("本机未入家庭项", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+
+        // 直接向同一 Room 库写入 fam-a 和 fam-b 的记录，验证所有查询严格按当前 familyId 过滤
+        val now = Instant.now()
+        val prodA = app.shengxin.core.Product(familyId = "fam-a", clientModifiedAt = now, updatedBy = "甲", brand = "", name = "A抽纸", spec = Spec())
+        val itemA = app.shengxin.core.Item(familyId = "fam-a", clientModifiedAt = now, updatedBy = "甲", name = "家庭A抽纸", category = Category.TISSUE, purchaseUnit = "提", basis = CompareBasis.PER_100_PULLS, preferredProductId = prodA.id)
+        val quoteA = app.shengxin.core.Quote(familyId = "fam-a", clientModifiedAt = now, updatedBy = "甲", itemId = itemA.id, productId = prodA.id, priceFen = 1500L, spec = Spec(layers = 3, pulls = 100, packs = 24), quotedAt = now, recordedBy = "甲")
+
+        val prodB = app.shengxin.core.Product(familyId = "fam-b", clientModifiedAt = now, updatedBy = "乙", brand = "", name = "B牙膏", spec = Spec())
+        val itemB = app.shengxin.core.Item(familyId = "fam-b", clientModifiedAt = now, updatedBy = "乙", name = "家庭B牙膏", category = Category.TOOTHPASTE, purchaseUnit = "支", basis = CompareBasis.PER_GRAM, preferredProductId = prodB.id)
+        val quoteB = app.shengxin.core.Quote(familyId = "fam-b", clientModifiedAt = now, updatedBy = "乙", itemId = itemB.id, productId = prodB.id, priceFen = 2200L, spec = Spec(grams = 200), quotedAt = now, recordedBy = "乙")
+
+        dev.db.withTransaction {
+            dev.db.productDao().upsert(prodA.toEntity())
+            dev.db.itemDao().upsert(itemA.toEntity())
+            dev.db.quoteDao().upsert(quoteA.toEntity())
+            dev.db.productDao().upsert(prodB.toEntity())
+            dev.db.itemDao().upsert(itemB.toEntity())
+            dev.db.quoteDao().upsert(quoteB.toEntity())
+        }
+
+        // 未加入家庭：只看到 local
+        assertEquals(listOf(localItem.id), dev.repo.observeItemSummaries().first().map { it.item.id })
+        assertNotNull(dev.repo.observeItemDetail(localItem.id).first())
+        assertNull(dev.repo.observeItemDetail(itemA.id).first())
+        assertNull(dev.repo.getItem(itemA.id))
+        assertNull(dev.repo.getLatestQuote(itemA.id, prodA.id))
+
+        // 切到 fam-a：只看到 fam-a
+        dev.store.saveSession(
+            AuthSession(
+                token = "tok-a",
+                user = UserInfo("u-a", "user_a", "甲"),
+                family = FamilyInfo("fam-a", "A家", listOf(FamilyMember("u-a", "甲"))),
+            )
+        )
+        assertEquals(listOf(itemA.id), dev.repo.observeItemSummaries().first().map { it.item.id })
+        assertNotNull(dev.repo.observeItemDetail(itemA.id).first())
+        assertEquals(1500L, dev.repo.getLatestQuote(itemA.id, prodA.id)?.priceFen)
+        assertNull(dev.repo.observeItemDetail(itemB.id).first())
+        assertNull(dev.repo.observeItemDetail(localItem.id).first())
+
+        // 切到 fam-b：只看到 fam-b
+        dev.store.saveSession(
+            AuthSession(
+                token = "tok-b",
+                user = UserInfo("u-b", "user_b", "乙"),
+                family = FamilyInfo("fam-b", "B家", listOf(FamilyMember("u-b", "乙"))),
+            )
+        )
+        assertEquals(listOf(itemB.id), dev.repo.observeItemSummaries().first().map { it.item.id })
+        assertNotNull(dev.repo.observeItemDetail(itemB.id).first())
+        assertNull(dev.repo.observeItemDetail(itemA.id).first())
+    }
+
+    @Test
+    fun c5_4_setAlternateAsPreferredSyncsToPeerAndPreservesDraftsOnOriginalProducts() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice()
+
+        devA.sync.register("alice", "password123", "小林")
+        devA.sync.createFamily("小林家")
+        val invite = devA.sync.createInvite()
+        devB.sync.register("mom", "password123", "妈妈")
+        devB.sync.joinFamily(invite.code)
+
+        // A 建项，首选 60 元（等），备用 18 元（囤），推送给 B
+        val item = devA.repo.createItem(
+            name = "维达抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.00"),
+            manualUsual = BigDecimal("2.00"),
+        )
+        val originalPrefId = item.preferredProductId!!
+        val originalAlt = devA.repo.ensureProductForSlot(item.id, useAlternate = true)!!
+        devA.repo.saveQuote(
+            itemId = item.id,
+            productId = originalPrefId,
+            priceFen = 6000L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "拼多多",
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        devA.repo.saveQuote(
+            itemId = item.id,
+            productId = originalAlt.id,
+            priceFen = 1800L,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            store = "京东",
+            link = null,
+            screenshotPath = null,
+            croppedProductImagePath = null,
+        )
+        assertTrue(devA.sync.syncNow())
+        assertTrue(devB.sync.syncNow())
+        assertEquals(originalPrefId, devB.repo.getItem(item.id)?.preferredProductId)
+        assertEquals(Verdict.WAIT, devB.repo.observeItemSummaries().first().single().verdict)
+
+        // A 在首选和备用上各自留一份草稿
+        devA.repo.upsertDraftForEdit(
+            itemId = item.id,
+            productId = originalPrefId,
+            priceFen = 1900L,
+            priceSuspicious = true,
+            spec = Spec(layers = 3, pulls = 100, packs = 24),
+            suspiciousSpecFields = emptyMap(),
+            store = "拼多多",
+            link = null,
+            screenshotPath = null,
+        )
+        devA.repo.upsertDraftForEdit(
+            itemId = item.id,
+            productId = originalAlt.id,
+            priceFen = 500L,
+            priceSuspicious = false,
+            spec = Spec(),
+            suspiciousSpecFields = emptyMap(),
+            store = null,
+            link = null,
+            screenshotPath = null,
+        )
+        assertTrue(devA.repo.getAllOutbox().isEmpty())
+
+        // R3：将备用设为首选 -> 只产生一次 Item 同步修改，且各自草稿跟着原商品走
+        val swapped = devA.repo.swapPreferredAndAlternate(item.id)
+        assertNotNull(swapped)
+        assertEquals(originalAlt.id, swapped.preferredProductId)
+        assertEquals(originalPrefId, swapped.alternateProductId)
+        val outboxAfterSwap = devA.repo.getAllOutbox()
+        assertEquals(1, outboxAfterSwap.size)
+        assertEquals(SyncTables.ITEMS, outboxAfterSwap.single().tableName)
+        assertEquals(item.id, outboxAfterSwap.single().recordId)
+
+        val prefDetailA = devA.repo.observeItemDetail(item.id, useAlternate = false).first()!!
+        val altDetailA = devA.repo.observeItemDetail(item.id, useAlternate = true).first()!!
+        assertEquals(originalAlt.id, prefDetailA.activeProduct?.id)
+        assertEquals(1800L, prefDetailA.latestQuote?.priceFen)
+        assertEquals(500L, prefDetailA.pendingDraft?.priceFen)
+        assertEquals(originalPrefId, altDetailA.activeProduct?.id)
+        assertEquals(6000L, altDetailA.latestQuote?.priceFen)
+        assertEquals(1900L, altDetailA.pendingDraft?.priceFen)
+
+        // 同步到另一端 B：B 看到首选已换且结论立即重算为「囤」
+        assertTrue(devA.sync.syncNow())
+        assertTrue(devB.sync.syncNow())
+        val itemOnB = devB.repo.getItem(item.id)!!
+        assertEquals(originalAlt.id, itemOnB.preferredProductId)
+        assertEquals(originalPrefId, itemOnB.alternateProductId)
+        val summaryOnB = devB.repo.observeItemSummaries().first().single()
+        assertEquals(1800L, summaryOnB.latestQuote?.priceFen)
+        assertEquals(Verdict.STOCK_UP, summaryOnB.verdict)
+    }
+
+    @Test
+    fun c5_5_legacy818c636SessionJsonAndDbUpgradePreservesLoginAndData() = runBlocking {
+        // 模拟 818c636 写入的会话 JSON（无 reauthRequired、无 sessionEpoch 字段）与无 session_epoch 的 v5 数据库
+        val devSeed = createDevice()
+        val liveSession = devSeed.sync.register("alice", "password123", "小林")
+        val family = devSeed.sync.createFamily("小林家")
+        val item = devSeed.repo.createItem("升级前抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, BigDecimal("1.50"), null)
+        assertTrue(devSeed.sync.syncNow())
+        val savedSeq = devSeed.repo.getLastServerSeq()
+
+        // 按 818c636 结构序列化 AuthSession（不含新字段）并用 Gson 反序列化
+        val legacyJson = """
+            {
+              "token": "${liveSession.token}",
+              "user": {"id": "${liveSession.user.id}", "account": "alice", "nickname": "小林"},
+              "family": {"id": "${family.id}", "name": "${family.name}", "members": [{"userId": "${liveSession.user.id}", "nickname": "小林"}]}
+            }
+        """.trimIndent()
+        val parsed = com.google.gson.Gson().fromJson(legacyJson, AuthSession::class.java)
+        assertFalse(parsed.reauthRequired)
+        assertNull(parsed.sessionEpoch)
+        assertTrue(parsed.hasValidToken)
+
+        // 清掉 DB 里的 session_epoch 模拟 818c636 升级前状态，但保留数据和 last_server_seq
+        devSeed.repo.clearSessionEpoch()
+        assertNull(devSeed.repo.getSessionEpoch())
+        devSeed.store.saveSession(parsed)
+
+        // 用新版本 SyncManager + MainViewModel 打开，登录态与数据都在且首次同步自动补齐会话代号
+        val upgradedSync = SyncManager(
+            sessionStore = devSeed.store,
+            repository = devSeed.repo,
+            apiClient = apiClient,
+            networkMonitor = devSeed.network,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also(openScopes::add),
+        ).also(openManagers::add)
+        val upgradedVm = MainViewModel(context as Application, devSeed.repo, ocrEngine = null, syncManager = upgradedSync)
+
+        assertEquals(AppScreen.ItemList, upgradedVm.uiState.value.screen)
+        assertEquals(listOf(item.id), devSeed.repo.observeItemSummaries().first().map { it.item.id })
+        assertEquals(savedSeq, devSeed.repo.getLastServerSeq())
+
+        // 升级后继续新增并同步到服务端
+        val afterUpgrade = devSeed.repo.createItem("升级后新项", Category.WIPES, "包", CompareBasis.PER_PIECE, null, null)
+        assertTrue(upgradedSync.syncNow())
+        assertNotNull(devSeed.store.session.value?.sessionEpoch)
+        assertEquals(devSeed.store.session.value?.sessionEpoch, devSeed.repo.getSessionEpoch())
+        assertTrue(fakeServer.getFamilyRecords(family.id).any { it.table == SyncTables.ITEMS && it.id == afterUpgrade.id })
+    }
+
     private suspend fun waitUntil(timeoutMs: Long = 4_000L, predicate: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
             if (predicate()) return
             delay(40)
         }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertTrue(predicate(), "Timed out after ${timeoutMs}ms")
     }
 }

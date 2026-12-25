@@ -23,8 +23,16 @@ import app.shengxin.shopping.sync.PullResponseDto
 import app.shengxin.shopping.sync.PushResultDto
 import app.shengxin.shopping.sync.SyncCodec
 import app.shengxin.shopping.sync.SyncTables
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -32,6 +40,7 @@ import java.time.temporal.ChronoUnit
 const val LOCAL_FAMILY_ID = "local"
 const val LOCAL_NICKNAME = "我"
 private const val META_LAST_SERVER_SEQ = "last_server_seq"
+private const val META_SESSION_EPOCH = "session_epoch"
 
 fun CompareBasis.relevantSpecFields(): Set<SpecField> = when (this) {
     CompareBasis.PER_100_PULLS -> setOf(
@@ -118,65 +127,89 @@ data class ItemDetailData(
     val priceLines: PriceLines,
 )
 
+data class PushMarkResult(
+    val applied: Boolean,
+    val hadConflict: Boolean,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
 class ShengxinRepository(
     private val db: ShengxinDatabase,
+    familyIdFlow: Flow<String>? = null,
+    private val onClearLocalMedia: (() -> Unit)? = null,
     private val identityProvider: () -> Pair<String, String> = { LOCAL_FAMILY_ID to LOCAL_NICKNAME },
 ) {
+    private val boundFamilyIdFlow = MutableStateFlow<Flow<String>?>(familyIdFlow)
+
+    internal fun bindFamilyIdFlow(flow: Flow<String>) {
+        if (boundFamilyIdFlow.value == null) {
+            boundFamilyIdFlow.value = flow
+        }
+    }
+
     private fun currentFamilyId(): String = identityProvider().first.ifBlank { LOCAL_FAMILY_ID }
     private fun resolveUpdatedBy(override: String?): String =
         override?.takeIf { it.isNotBlank() } ?: identityProvider().second.ifBlank { LOCAL_NICKNAME }
 
+    private fun activeFamilyIdFlow(): Flow<String> = boundFamilyIdFlow.flatMapLatest { bound ->
+        (bound ?: flow { emit(currentFamilyId()) })
+            .map { it.ifBlank { LOCAL_FAMILY_ID } }
+            .distinctUntilChanged()
+    }
+
     fun observeOutbox(): Flow<List<SyncOutboxEntity>> = db.syncOutboxDao().observeAll()
 
-    fun observePendingSyncInfo(): Flow<PendingSyncInfo> = combine(
-        db.itemDao().observeActive(),
-        db.quoteDao().observeActive(),
-        db.evidenceDao().observeActive(),
-        db.purchaseDao().observeActive(),
-        db.syncOutboxDao().observeAll(),
-    ) { items, quotes, evidence, purchases, outbox ->
-        if (outbox.isEmpty()) {
-            PendingSyncInfo()
-        } else {
-            val productToItem = buildMap {
-                for (item in items) {
-                    item.preferredProductId?.let { put(it, item.id) }
-                    item.alternateProductId?.let { put(it, item.id) }
+    fun observePendingSyncInfo(): Flow<PendingSyncInfo> = activeFamilyIdFlow().flatMapLatest { familyId ->
+        combine(
+            db.itemDao().observeActiveByFamily(familyId),
+            db.quoteDao().observeActiveByFamily(familyId),
+            db.evidenceDao().observeActiveByFamily(familyId),
+            db.purchaseDao().observeActiveByFamily(familyId),
+            db.syncOutboxDao().observeAll(),
+        ) { items, quotes, evidence, purchases, outbox ->
+            if (outbox.isEmpty()) {
+                PendingSyncInfo()
+            } else {
+                val productToItem = buildMap {
+                    for (item in items) {
+                        item.preferredProductId?.let { put(it, item.id) }
+                        item.alternateProductId?.let { put(it, item.id) }
+                    }
                 }
-            }
-            val quoteToItem = quotes.associate { it.id to it.itemId }
-            val purchaseToItem = purchases.associate { it.id to it.itemId }
-            val evidenceToItem = evidence.mapNotNull { ev ->
-                productToItem[ev.productId]?.let { ev.id to it }
-            }.toMap()
+                val quoteToItem = quotes.associate { it.id to it.itemId }
+                val purchaseToItem = purchases.associate { it.id to it.itemId }
+                val evidenceToItem = evidence.mapNotNull { ev ->
+                    productToItem[ev.productId]?.let { ev.id to it }
+                }.toMap()
 
-            val affectedKeys = mutableSetOf<String>()
-            for (row in outbox) {
-                val mappedItemId = when (row.tableName) {
-                    SyncTables.ITEMS -> row.recordId
-                    SyncTables.PRODUCTS -> productToItem[row.recordId]
-                    SyncTables.QUOTES -> quoteToItem[row.recordId]
-                    SyncTables.PURCHASES -> purchaseToItem[row.recordId]
-                    SyncTables.EVIDENCE -> evidenceToItem[row.recordId]
-                    else -> null
+                val affectedKeys = mutableSetOf<String>()
+                for (row in outbox) {
+                    val mappedItemId = when (row.tableName) {
+                        SyncTables.ITEMS -> row.recordId
+                        SyncTables.PRODUCTS -> productToItem[row.recordId]
+                        SyncTables.QUOTES -> quoteToItem[row.recordId]
+                        SyncTables.PURCHASES -> purchaseToItem[row.recordId]
+                        SyncTables.EVIDENCE -> evidenceToItem[row.recordId]
+                        else -> null
+                    }
+                    affectedKeys.add(mappedItemId ?: "${row.tableName}:${row.recordId}")
                 }
-                affectedKeys.add(mappedItemId ?: "${row.tableName}:${row.recordId}")
+                PendingSyncInfo(
+                    pendingItemCount = affectedKeys.size,
+                    pendingOutboxCount = outbox.size,
+                    oldestQueuedAtMs = outbox.minOfOrNull { it.queuedAt },
+                )
             }
-            PendingSyncInfo(
-                pendingItemCount = affectedKeys.size,
-                pendingOutboxCount = outbox.size,
-                oldestQueuedAtMs = outbox.minOfOrNull { it.queuedAt },
-            )
         }
     }
 
-    fun observeItemSummaries(): Flow<List<ItemSummary>> {
+    fun observeItemSummaries(): Flow<List<ItemSummary>> = activeFamilyIdFlow().flatMapLatest { familyId ->
         val coreFlow = combine(
-            db.itemDao().observeActive(),
-            db.productDao().observeActive(),
-            db.quoteDao().observeActive(),
-            db.evidenceDao().observeActive(),
-            db.purchaseDao().observeActive(),
+            db.itemDao().observeActiveByFamily(familyId),
+            db.productDao().observeActiveByFamily(familyId),
+            db.quoteDao().observeActiveByFamily(familyId),
+            db.evidenceDao().observeActiveByFamily(familyId),
+            db.purchaseDao().observeActiveByFamily(familyId),
         ) { itemEntities, productEntities, quoteEntities, evidenceEntities, purchaseEntities ->
             val products = productEntities.associate { it.id to it.toCore() }
             val quotesByItem = quoteEntities.map { it.toCore() }.groupBy { it.itemId }
@@ -218,7 +251,7 @@ class ShengxinRepository(
                 )
             }
         }
-        return combine(
+        combine(
             coreFlow,
             db.localQuoteDraftDao().observeAll(),
             db.syncOutboxDao().observeAll(),
@@ -254,66 +287,68 @@ class ShengxinRepository(
         val evidenceIds: Set<String>,
     )
 
-    fun observeItemDetail(itemId: String, useAlternate: Boolean = false): Flow<ItemDetailData?> {
-        val coreFlow = combine(
-            db.itemDao().observeById(itemId),
-            db.productDao().observeActive(),
-            db.quoteDao().observeByItem(itemId),
-            db.evidenceDao().observeActive(),
-            db.purchaseDao().observeByItem(itemId),
-        ) { itemEntity, productEntities, quoteEntities, evidenceEntities, purchaseEntities ->
-            val item = itemEntity?.toCore() ?: return@combine null
-            val products = productEntities.associate { it.id to it.toCore() }
-            val preferred = item.preferredProductId?.let(products::get)
-            val alternate = item.alternateProductId?.let(products::get)
-            val activeProduct = if (useAlternate) alternate else preferred
-            val quotes = quoteEntities.map { it.toCore() }
-            val latestQuote = activeProduct?.let { prod ->
-                quotes.firstOrNull { it.productId == prod.id }
-            } ?: if (!useAlternate) quotes.firstOrNull() else null
-            val evidence = activeProduct?.id?.let { prodId ->
-                evidenceEntities.filter { it.productId == prodId }.map { it.toCore() }
-            }.orEmpty()
-            val purchases = purchaseEntities.map { it.toCore() }
-            val lines = priceLines(item.manualGood, item.manualUsual, purchases)
-            ItemDetailData(
-                item = item,
-                useAlternate = useAlternate,
-                preferredProduct = preferred,
-                alternateProduct = alternate,
-                activeProduct = activeProduct,
-                latestQuote = latestQuote,
-                screenshotPath = null,
-                pendingDraft = null,
-                evidence = evidence,
-                evidenceSummary = aggregate(evidence),
-                purchases = purchases,
-                priceLines = lines,
-            )
+    fun observeItemDetail(itemId: String, useAlternate: Boolean = false): Flow<ItemDetailData?> =
+        activeFamilyIdFlow().flatMapLatest { familyId ->
+            val coreFlow = combine(
+                db.itemDao().observeByIdAndFamily(itemId, familyId),
+                db.productDao().observeActiveByFamily(familyId),
+                db.quoteDao().observeByItemAndFamily(itemId, familyId),
+                db.evidenceDao().observeActiveByFamily(familyId),
+                db.purchaseDao().observeByItemAndFamily(itemId, familyId),
+            ) { itemEntity, productEntities, quoteEntities, evidenceEntities, purchaseEntities ->
+                val item = itemEntity?.toCore() ?: return@combine null
+                val products = productEntities.associate { it.id to it.toCore() }
+                val preferred = item.preferredProductId?.let(products::get)
+                val alternate = item.alternateProductId?.let(products::get)
+                val activeProduct = if (useAlternate) alternate else preferred
+                val quotes = quoteEntities.map { it.toCore() }
+                val latestQuote = activeProduct?.let { prod ->
+                    quotes.firstOrNull { it.productId == prod.id }
+                } ?: if (!useAlternate) quotes.firstOrNull() else null
+                val evidence = activeProduct?.id?.let { prodId ->
+                    evidenceEntities.filter { it.productId == prodId }.map { it.toCore() }
+                }.orEmpty()
+                val purchases = purchaseEntities.map { it.toCore() }
+                val lines = priceLines(item.manualGood, item.manualUsual, purchases)
+                ItemDetailData(
+                    item = item,
+                    useAlternate = useAlternate,
+                    preferredProduct = preferred,
+                    alternateProduct = alternate,
+                    activeProduct = activeProduct,
+                    latestQuote = latestQuote,
+                    screenshotPath = null,
+                    pendingDraft = null,
+                    evidence = evidence,
+                    evidenceSummary = aggregate(evidence),
+                    purchases = purchases,
+                    priceLines = lines,
+                )
+            }
+
+            combine(
+                coreFlow,
+                db.localQuoteMediaDao().observeAll(),
+                db.localQuoteDraftDao().observeByItem(itemId),
+            ) { detail, mediaList, draftEntities ->
+                if (detail == null) return@combine null
+                val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
+                val draft = draftEntities.firstOrNull { entity ->
+                    when {
+                        detail.activeProduct != null -> entity.productId == detail.activeProduct.id
+                        !detail.useAlternate -> entity.productId != detail.alternateProduct?.id
+                        else -> false
+                    }
+                }?.toDomain()
+                detail.copy(
+                    screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
+                    pendingDraft = draft,
+                )
+            }
         }
 
-        return combine(
-            coreFlow,
-            db.localQuoteMediaDao().observeAll(),
-            db.localQuoteDraftDao().observeByItem(itemId),
-        ) { detail, mediaList, draftEntities ->
-            if (detail == null) return@combine null
-            val mediaMap = mediaList.associate { it.quoteId to it.screenshotPath }
-            val draft = draftEntities.firstOrNull { entity ->
-                when {
-                    detail.activeProduct != null -> entity.productId == detail.activeProduct.id
-                    !detail.useAlternate -> entity.productId != detail.alternateProduct?.id
-                    else -> false
-                }
-            }?.toDomain()
-            detail.copy(
-                screenshotPath = detail.latestQuote?.id?.let(mediaMap::get),
-                pendingDraft = draft,
-            )
-        }
-    }
-
-    suspend fun getItem(itemId: String): Item? = db.itemDao().getById(itemId)?.takeIf { !it.deleted }?.toCore()
+    suspend fun getItem(itemId: String): Item? =
+        db.itemDao().getByIdAndFamily(itemId, currentFamilyId())?.takeIf { !it.deleted }?.toCore()
 
     suspend fun createItem(
         name: String,
@@ -370,11 +405,12 @@ class ShengxinRepository(
         manualUsual: BigDecimal?,
         updatedBy: String? = null,
     ): Item? {
-        val existing = db.itemDao().getById(itemId)?.toCore() ?: return null
+        val familyId = currentFamilyId()
+        val existing = db.itemDao().getByIdAndFamily(itemId, familyId)?.toCore() ?: return null
         val actor = resolveUpdatedBy(updatedBy)
         val now = nextModifiedInstant(existing.clientModifiedAt)
         val updated = existing.copy(
-            familyId = currentFamilyId(),
+            familyId = familyId,
             clientModifiedAt = now,
             updatedBy = actor,
             name = name.trim(),
@@ -390,10 +426,10 @@ class ShengxinRepository(
             enqueueItemLocked(updatedEntity)
             val preferredId = updated.preferredProductId
             if (preferredId != null) {
-                val product = db.productDao().getById(preferredId)?.toCore()
+                val product = db.productDao().getByIdAndFamily(preferredId, familyId)?.toCore()
                 if (product != null && product.name == existing.name) {
                     val updatedProductEntity = product.copy(
-                        familyId = currentFamilyId(),
+                        familyId = familyId,
                         name = updated.name,
                         clientModifiedAt = nextModifiedInstant(product.clientModifiedAt),
                         updatedBy = actor,
@@ -406,11 +442,38 @@ class ShengxinRepository(
         return updated
     }
 
+    /**
+     * 将备用商品设为首选：互换 Item 的 preferredProductId 与 alternateProductId，
+     * 仅作为一次 Item 修改进入同步队列；草稿按 (itemId, productId) 绑定，跟着原商品走。
+     */
+    suspend fun swapPreferredAndAlternate(itemId: String, updatedBy: String? = null): Item? {
+        val familyId = currentFamilyId()
+        val existing = db.itemDao().getByIdAndFamily(itemId, familyId)?.takeIf { !it.deleted }?.toCore()
+            ?: return null
+        val alternateId = existing.alternateProductId ?: return null
+        val actor = resolveUpdatedBy(updatedBy)
+        val now = nextModifiedInstant(existing.clientModifiedAt)
+        val updated = existing.copy(
+            familyId = familyId,
+            clientModifiedAt = now,
+            updatedBy = actor,
+            preferredProductId = alternateId,
+            alternateProductId = existing.preferredProductId,
+        )
+        val entity = updated.toEntity()
+        db.withTransaction {
+            db.itemDao().upsert(entity)
+            enqueueItemLocked(entity)
+        }
+        return updated
+    }
+
     suspend fun deleteItem(itemId: String, updatedBy: String? = null) {
-        val existing = db.itemDao().getById(itemId)?.toCore() ?: return
+        val familyId = currentFamilyId()
+        val existing = db.itemDao().getByIdAndFamily(itemId, familyId)?.toCore() ?: return
         val actor = resolveUpdatedBy(updatedBy)
         val deletedEntity = existing.copy(
-            familyId = currentFamilyId(),
+            familyId = familyId,
             deleted = true,
             clientModifiedAt = nextModifiedInstant(existing.clientModifiedAt),
             updatedBy = actor,
@@ -423,13 +486,13 @@ class ShengxinRepository(
     }
 
     suspend fun ensureProductForSlot(itemId: String, useAlternate: Boolean): Product? {
-        val item = db.itemDao().getById(itemId)?.toCore() ?: return null
+        val familyId = currentFamilyId()
+        val item = db.itemDao().getByIdAndFamily(itemId, familyId)?.toCore() ?: return null
         val existingId = if (useAlternate) item.alternateProductId else item.preferredProductId
         if (existingId != null) {
-            db.productDao().getById(existingId)?.toCore()?.let { return it }
+            db.productDao().getByIdAndFamily(existingId, familyId)?.toCore()?.let { return it }
         }
         val now = nextModifiedInstant(item.clientModifiedAt)
-        val familyId = currentFamilyId()
         val actor = resolveUpdatedBy(null)
         val product = Product(
             familyId = familyId,
@@ -457,7 +520,7 @@ class ShengxinRepository(
     }
 
     suspend fun getLatestQuote(itemId: String, productId: String): Quote? =
-        db.quoteDao().getLatestByItemAndProduct(itemId, productId)?.toCore()
+        db.quoteDao().getLatestByItemAndProductAndFamily(itemId, productId, currentFamilyId())?.toCore()
 
     suspend fun saveQuote(
         itemId: String,
@@ -473,7 +536,7 @@ class ShengxinRepository(
     ): Quote {
         val familyId = currentFamilyId()
         val actor = resolveUpdatedBy(updatedBy)
-        val existing = existingQuoteId?.let { db.quoteDao().getById(it)?.toCore() }
+        val existing = existingQuoteId?.let { db.quoteDao().getById(it)?.takeIf { q -> q.familyId == familyId }?.toCore() }
         val now = if (existing != null) nextModifiedInstant(existing.clientModifiedAt) else Instant.now()
         val quote = if (existing != null) {
             existing.copy(
@@ -510,7 +573,7 @@ class ShengxinRepository(
                 db.localQuoteMediaDao().upsert(LocalQuoteMediaEntity(quote.id, screenshotPath))
             }
             if (croppedProductImagePath != null) {
-                val product = db.productDao().getById(productId)?.toCore()
+                val product = db.productDao().getByIdAndFamily(productId, familyId)?.toCore()
                 if (product != null && product.image == null) {
                     val updatedProductEntity = product.copy(
                         familyId = familyId,
@@ -667,7 +730,7 @@ class ShengxinRepository(
     }
 
     suspend fun discardDraftForSlot(itemId: String, useAlternate: Boolean) {
-        val item = db.itemDao().getById(itemId)?.toCore() ?: return
+        val item = db.itemDao().getByIdAndFamily(itemId, currentFamilyId())?.toCore() ?: return
         val productId = if (useAlternate) item.alternateProductId else item.preferredProductId
         if (productId != null) {
             db.localQuoteDraftDao().deleteByItemAndProduct(itemId, productId)
@@ -735,7 +798,7 @@ class ShengxinRepository(
         updatedBy: String,
     ): Quote {
         val familyId = currentFamilyId()
-        val existingQuote = db.quoteDao().getLatestByItemAndProduct(itemId, productId)?.toCore()
+        val existingQuote = db.quoteDao().getLatestByItemAndProductAndFamily(itemId, productId, familyId)?.toCore()
         val baseNow = Instant.now()
         val now = if (existingQuote != null) {
             maxOf(
@@ -768,7 +831,7 @@ class ShengxinRepository(
                 db.localQuoteMediaDao().upsert(LocalQuoteMediaEntity(quote.id, screenshotPath))
             }
             if (thumbnailPath != null) {
-                val product = db.productDao().getById(productId)?.toCore()
+                val product = db.productDao().getByIdAndFamily(productId, familyId)?.toCore()
                 if (product != null && product.image == null) {
                     val updatedProductEntity = product.copy(
                         familyId = familyId,
@@ -795,6 +858,21 @@ class ShengxinRepository(
 
     suspend fun getLastServerSeq(): Long =
         db.syncMetadataDao().get(META_LAST_SERVER_SEQ)?.toLongOrNull() ?: 0L
+
+    suspend fun getSessionEpoch(): String? =
+        db.syncMetadataDao().get(META_SESSION_EPOCH)
+
+    suspend fun setSessionEpoch(epoch: String) {
+        db.withTransaction {
+            db.syncMetadataDao().put(SyncMetadataEntity(META_SESSION_EPOCH, epoch))
+        }
+    }
+
+    suspend fun clearSessionEpoch() {
+        db.withTransaction {
+            db.syncMetadataDao().delete(META_SESSION_EPOCH)
+        }
+    }
 
     /**
      * 首次创建或加入家庭：把 familyId = local 的全部五张同步表数据归入该家庭并全部放进待推送队列。
@@ -864,16 +942,23 @@ class ShengxinRepository(
     }
 
     /**
-     * 推送返回后，仅删除 clientModifiedAt 未在飞行途中被新编辑覆盖的待推送项；
-     * 若有 applied=false（服务器已有更新版本），返回 true 触发立即拉取。
+     * 推送返回后，仅在会话代号一致时删除 clientModifiedAt 未在飞行途中被新编辑覆盖的待推送项；
+     * 若有 applied=false（服务器已有更新版本），标记 hadConflict=true 触发立即拉取。
      */
     suspend fun markPushedBatch(
         batch: List<SyncOutboxEntity>,
         results: List<PushResultDto>,
-    ): Boolean {
+        expectedSessionEpoch: String? = null,
+    ): PushMarkResult {
         val resultMap = results.associateBy { it.table to it.id }
-        var hadConflict = false
-        db.withTransaction {
+        return db.withTransaction {
+            if (expectedSessionEpoch != null) {
+                val currentEpoch = db.syncMetadataDao().get(META_SESSION_EPOCH)
+                if (currentEpoch != expectedSessionEpoch) {
+                    return@withTransaction PushMarkResult(applied = false, hadConflict = false)
+                }
+            }
+            var hadConflict = false
             for (row in batch) {
                 val result = resultMap[row.tableName to row.recordId] ?: continue
                 db.syncOutboxDao().deleteIfVersionMatches(
@@ -893,15 +978,26 @@ class ShengxinRepository(
                     hadConflict = true
                 }
             }
+            PushMarkResult(applied = true, hadConflict = hadConflict)
         }
-        return hadConflict
     }
 
     /**
-     * 同事务合并一整页拉取数据并推进游标：本机待推送或本地已存在的较新 clientModifiedAt 不被旧数据覆盖。
+     * 同事务核对会话代号并合并一整页拉取数据、推进游标：
+     * 会话代号不一致直接丢弃；本机待推送或本地已存在的较新 clientModifiedAt 不被旧数据覆盖。
      */
-    suspend fun applyPulledPage(familyId: String, page: PullResponseDto) {
-        db.withTransaction {
+    suspend fun applyPulledPage(
+        familyId: String,
+        page: PullResponseDto,
+        expectedSessionEpoch: String? = null,
+    ): Boolean {
+        return db.withTransaction {
+            if (expectedSessionEpoch != null) {
+                val currentEpoch = db.syncMetadataDao().get(META_SESSION_EPOCH)
+                if (currentEpoch != expectedSessionEpoch) {
+                    return@withTransaction false
+                }
+            }
             for (change in page.changes) {
                 val pending = db.syncOutboxDao().get(change.table, change.id)
                 if (pending != null && pending.clientModifiedAt > change.clientModifiedAt) {
@@ -910,10 +1006,10 @@ class ShengxinRepository(
                 when (change.table) {
                     SyncTables.ITEMS -> {
                         val existing = db.itemDao().getById(change.id)
-                        if (existing != null && existing.clientModifiedAt > change.clientModifiedAt) {
+                        if (existing != null && existing.familyId == familyId && existing.clientModifiedAt > change.clientModifiedAt) {
                             continue
                         }
-                        val decoded = SyncCodec.decodeItem(change, familyId, existing)
+                        val decoded = SyncCodec.decodeItem(change, familyId, existing?.takeIf { it.familyId == familyId })
                         db.itemDao().upsert(decoded)
                         if (decoded.deleted) {
                             db.localQuoteDraftDao().deleteByItem(decoded.id)
@@ -921,31 +1017,31 @@ class ShengxinRepository(
                     }
                     SyncTables.PRODUCTS -> {
                         val existing = db.productDao().getById(change.id)
-                        if (existing != null && existing.clientModifiedAt > change.clientModifiedAt) {
+                        if (existing != null && existing.familyId == familyId && existing.clientModifiedAt > change.clientModifiedAt) {
                             continue
                         }
-                        db.productDao().upsert(SyncCodec.decodeProduct(change, familyId, existing))
+                        db.productDao().upsert(SyncCodec.decodeProduct(change, familyId, existing?.takeIf { it.familyId == familyId }))
                     }
                     SyncTables.QUOTES -> {
                         val existing = db.quoteDao().getById(change.id)
-                        if (existing != null && existing.clientModifiedAt > change.clientModifiedAt) {
+                        if (existing != null && existing.familyId == familyId && existing.clientModifiedAt > change.clientModifiedAt) {
                             continue
                         }
-                        db.quoteDao().upsert(SyncCodec.decodeQuote(change, familyId, existing))
+                        db.quoteDao().upsert(SyncCodec.decodeQuote(change, familyId, existing?.takeIf { it.familyId == familyId }))
                     }
                     SyncTables.EVIDENCE -> {
                         val existing = db.evidenceDao().getById(change.id)
-                        if (existing != null && existing.clientModifiedAt > change.clientModifiedAt) {
+                        if (existing != null && existing.familyId == familyId && existing.clientModifiedAt > change.clientModifiedAt) {
                             continue
                         }
-                        db.evidenceDao().upsert(SyncCodec.decodeEvidence(change, familyId, existing))
+                        db.evidenceDao().upsert(SyncCodec.decodeEvidence(change, familyId, existing?.takeIf { it.familyId == familyId }))
                     }
                     SyncTables.PURCHASES -> {
                         val existing = db.purchaseDao().getById(change.id)
-                        if (existing != null && existing.clientModifiedAt > change.clientModifiedAt) {
+                        if (existing != null && existing.familyId == familyId && existing.clientModifiedAt > change.clientModifiedAt) {
                             continue
                         }
-                        db.purchaseDao().upsert(SyncCodec.decodePurchase(change, familyId, existing))
+                        db.purchaseDao().upsert(SyncCodec.decodePurchase(change, familyId, existing?.takeIf { it.familyId == familyId }))
                     }
                 }
                 if (pending != null) {
@@ -959,11 +1055,20 @@ class ShengxinRepository(
             val currentSeq = db.syncMetadataDao().get(META_LAST_SERVER_SEQ)?.toLongOrNull() ?: 0L
             val nextSeq = maxOf(currentSeq, page.nextSince)
             db.syncMetadataDao().put(SyncMetadataEntity(META_LAST_SERVER_SEQ, nextSeq.toString()))
+            true
         }
     }
 
     suspend fun clearAllDataForLogout() {
+        val mediaPaths = mutableSetOf<String>()
         db.withTransaction {
+            mediaPaths.addAll(db.localQuoteMediaDao().getAllScreenshotPaths())
+            db.localQuoteDraftDao().getAll().forEach { draft ->
+                draft.screenshotPath?.let(mediaPaths::add)
+                draft.thumbnailPath?.let(mediaPaths::add)
+            }
+            mediaPaths.addAll(db.productDao().getAllImagePaths())
+
             db.localQuoteDraftDao().deleteAll()
             db.localQuoteMediaDao().deleteAll()
             db.syncOutboxDao().deleteAll()
@@ -973,6 +1078,10 @@ class ShengxinRepository(
             db.quoteDao().deleteAll()
             db.itemDao().deleteAll()
             db.productDao().deleteAll()
+        }
+        withContext(Dispatchers.IO) {
+            runCatching { onClearLocalMedia?.invoke() }
+            ImageStorage.clearMediaPaths(mediaPaths)
         }
     }
 
