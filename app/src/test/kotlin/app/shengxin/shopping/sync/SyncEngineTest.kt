@@ -1,0 +1,662 @@
+package app.shengxin.shopping.sync
+
+import android.content.Context
+import androidx.room.Room
+import androidx.room.withTransaction
+import androidx.test.core.app.ApplicationProvider
+import app.shengxin.core.Category
+import app.shengxin.core.CompareBasis
+import app.shengxin.core.Evidence
+import app.shengxin.core.EvidenceSource
+import app.shengxin.core.EvidenceStatus
+import app.shengxin.core.Purchase
+import app.shengxin.core.Spec
+import app.shengxin.shopping.data.LOCAL_FAMILY_ID
+import app.shengxin.shopping.data.LOCAL_NICKNAME
+import app.shengxin.shopping.data.ShengxinDatabase
+import app.shengxin.shopping.data.ShengxinRepository
+import app.shengxin.shopping.data.toCore
+import app.shengxin.shopping.data.toEntity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Before
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.math.BigDecimal
+import java.time.Instant
+import java.time.LocalDate
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class SyncEngineTest {
+    private lateinit var context: Context
+    private lateinit var fakeServer: FakeShengxinServer
+    private lateinit var apiClient: ShengxinApiClient
+
+    private val openDbs = mutableListOf<ShengxinDatabase>()
+    private val openScopes = mutableListOf<CoroutineScope>()
+    private val openManagers = mutableListOf<SyncManager>()
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        fakeServer = FakeShengxinServer().also { it.start() }
+        apiClient = ShengxinApiClient()
+    }
+
+    @After
+    fun tearDown() {
+        openManagers.forEach { it.disconnectWebSocket(cancelReconnect = true) }
+        openScopes.forEach { it.cancel() }
+        openDbs.forEach { it.close() }
+        fakeServer.shutdown()
+    }
+
+    private data class TestDevice(
+        val db: ShengxinDatabase,
+        val store: InMemorySessionStore,
+        val network: FakeNetworkMonitor,
+        val repo: ShengxinRepository,
+        val sync: SyncManager,
+    )
+
+    private fun createDevice(
+        pullPageLimit: Int = 200,
+        pushBaseBackoffMs: Long = 60_000L,
+    ): TestDevice {
+        val db = Room.inMemoryDatabaseBuilder(context, ShengxinDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        openDbs.add(db)
+        val store = InMemorySessionStore(initialServerUrl = fakeServer.baseUrl)
+        val network = FakeNetworkMonitor(initialOnline = true)
+        val repo = ShengxinRepository(db) {
+            val s = store.session.value
+            (s?.family?.id ?: LOCAL_FAMILY_ID) to (s?.user?.nickname ?: LOCAL_NICKNAME)
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        openScopes.add(scope)
+        val sync = SyncManager(
+            sessionStore = store,
+            repository = repo,
+            apiClient = apiClient,
+            networkMonitor = network,
+            scope = scope,
+            pushBaseBackoffMs = pushBaseBackoffMs,
+            wsBaseReconnectDelayMs = 100L,
+            pullPageLimit = pullPageLimit,
+        )
+        openManagers.add(sync)
+        return TestDevice(db, store, network, repo, sync)
+    }
+
+    @Test
+    fun outboxWrittenInSameTransactionAsBusinessWritesAndDraftsNeverEnqueued() = runBlocking {
+        val dev = createDevice()
+        val item = dev.repo.createItem(
+            name = "维达超韧抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.55"),
+            manualUsual = BigDecimal("1.79"),
+        )
+        val productId = item.preferredProductId!!
+
+        // createItem 同事务写入 product + item 两条待推送
+        val outboxAfterCreate = dev.repo.getAllOutbox()
+        assertEquals(
+            setOf(SyncTables.PRODUCTS to productId, SyncTables.ITEMS to item.id),
+            outboxAfterCreate.map { it.tableName to it.recordId }.toSet(),
+        )
+
+        // 本机草稿（saveDraft / upsertDraftForEdit）绝不进入待推送队列
+        dev.repo.saveDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 4590L,
+            priceSuspicious = true,
+            priceSuspiciousReason = "可疑",
+            spec = Spec(layers = 3, pulls = 130, packs = 24),
+            suspiciousSpecFields = emptyMap(),
+            store = "京东",
+            link = "https://item.jd.com/1.html",
+            screenshotPath = "/tmp/shot.jpg",
+            thumbnailPath = "/tmp/thumb.jpg",
+        )
+        assertEquals(2, dev.repo.getAllOutbox().size)
+
+        // 草稿确认后正式报价（+ 主图更新）写入同步表并同事务入队
+        val quote = dev.repo.promoteDraft(
+            itemId = item.id,
+            productId = productId,
+            priceFen = 4590L,
+            spec = Spec(layers = 3, pulls = 130, packs = 24),
+            store = "京东",
+            link = "https://item.jd.com/1.html",
+        )!!
+        assertTrue(dev.repo.getAllOutbox().any { it.tableName == SyncTables.QUOTES && it.recordId == quote.id })
+
+        // 证据与买入记录也同事务入队
+        val ev = dev.repo.saveEvidence(
+            Evidence(
+                updatedBy = "小林",
+                productId = productId,
+                type = "执行标准",
+                status = EvidenceStatus.VERIFIED,
+                source = EvidenceSource.PACKAGING,
+                number = "GB/T 20808",
+            )
+        )
+        val pur = dev.repo.savePurchase(
+            Purchase(
+                updatedBy = "小林",
+                itemId = item.id,
+                productId = productId,
+                spec = Spec(layers = 3, pulls = 130, packs = 24),
+                priceFen = 4590L,
+                quantity = 1,
+                unitPrice = BigDecimal("1.47"),
+                date = LocalDate.of(2026, 12, 25),
+            )
+        )
+        val keys = dev.repo.getAllOutbox().map { it.tableName to it.recordId }.toSet()
+        assertTrue((SyncTables.EVIDENCE to ev.id) in keys)
+        assertTrue((SyncTables.PURCHASES to pur.id) in keys)
+
+        // 验证同事务回滚原子性：事务中途抛异常时业务表和待推送队列都不落盘
+        val beforeCount = dev.db.itemDao().observeActive().first().size
+        val beforeOutbox = dev.repo.getAllOutbox().size
+        runCatching {
+            dev.db.withTransaction {
+                val rollbackItem = item.copy(id = "rollback-id", name = "不应落盘").toEntity()
+                dev.db.itemDao().upsert(rollbackItem)
+                dev.db.syncOutboxDao().upsert(
+                    app.shengxin.shopping.data.SyncOutboxEntity(
+                        tableName = SyncTables.ITEMS,
+                        recordId = rollbackItem.id,
+                        clientModifiedAt = rollbackItem.clientModifiedAt,
+                        deleted = false,
+                        payloadJson = SyncCodec.encodeItemData(rollbackItem),
+                        queuedAt = rollbackItem.clientModifiedAt,
+                    )
+                )
+                error("模拟事务失败")
+            }
+        }
+        assertEquals(beforeCount, dev.db.itemDao().observeActive().first().size)
+        assertEquals(beforeOutbox, dev.repo.getAllOutbox().size)
+        assertNull(dev.db.itemDao().getById("rollback-id"))
+    }
+
+    @Test
+    fun pushRetryUsesSameIdAndClientModifiedAtWithoutAllocatingDuplicateSeq(): Unit = runBlocking {
+        val dev = createDevice(pushBaseBackoffMs = 60_000L)
+        dev.sync.register("alice", "password123", "小林")
+        val family = dev.sync.createFamily("小林家")
+        // 等待建家庭触发的初始空同步完成，再开始故障注入
+        waitUntil { !dev.sync.status.value.isSyncing && dev.sync.status.value.lastSyncedAtMs != null }
+
+        val item = dev.repo.createItem(
+            name = "心相印抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.40"),
+            manualUsual = null,
+        )
+
+        // 模拟服务端已落库但响应在网络途中丢失（502）：客户端保留原 outbox 并以同一 id + clientModifiedAt 重试
+        fakeServer.failPushAfterApplyCount.set(1)
+        val firstAttemptOk = dev.sync.syncNow()
+        assertFalse(firstAttemptOk)
+        assertTrue(dev.sync.status.value.showOfflineBanner)
+        val seqAfterFirst = fakeServer.getFamilySeq(family.id)
+        assertEquals(2L, seqAfterFirst) // 1 product + 1 item
+        assertEquals(2, dev.repo.getAllOutbox().size)
+
+        // 第二次重试携带相同的 id + clientModifiedAt，服务端去重不分配新 serverSeq
+        val retryOk = dev.sync.syncNow()
+        assertTrue(retryOk)
+        assertFalse(dev.sync.status.value.showOfflineBanner)
+        assertTrue(dev.repo.getAllOutbox().isEmpty())
+        assertEquals(seqAfterFirst, fakeServer.getFamilySeq(family.id))
+        assertEquals(2, fakeServer.getFamilyRecords(family.id).size)
+        assertNotNull(dev.db.itemDao().getById(item.id)?.serverSeq)
+        Unit
+    }
+
+    @Test
+    fun pullMergeDoesNotOverwriteNewerLocalPendingChangeAndAppliesNewerRemote() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice()
+
+        devA.sync.register("alice", "password123", "小林")
+        val family = devA.sync.createFamily("小林家")
+        val invite = devA.sync.createInvite()
+
+        devB.sync.register("mom", "password123", "妈妈")
+        devB.sync.joinFamily(invite.code)
+
+        // A 先建两项并推送，B 拉下来
+        val itemKeepLocal = devA.repo.createItem("抽纸旧名", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        val itemTakeRemote = devA.repo.createItem("牙膏旧名", Category.TOOTHPASTE, "支", CompareBasis.PER_GRAM, null, null)
+        assertTrue(devA.sync.syncNow())
+        assertTrue(devB.sync.syncNow())
+
+        // B 改两项并推送（时间 t1）
+        devB.repo.updateItem(itemKeepLocal.id, "妈妈改的抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        devB.repo.updateItem(itemTakeRemote.id, "妈妈改的牙膏", Category.TOOTHPASTE, "支", CompareBasis.PER_GRAM, null, null)
+        assertTrue(devB.sync.syncNow())
+
+        // A 本地对 itemKeepLocal 做了一个更晚的离线修改（强制更晚时间戳写入，留在 outbox 未推送）
+        val serverTime = fakeServer.getFamilyRecords(family.id)
+            .first { it.table == SyncTables.ITEMS && it.id == itemKeepLocal.id }.clientModifiedAt
+        val newerLocalTime = serverTime + 10_000L
+        val localEntity = devA.db.itemDao().getById(itemKeepLocal.id)!!.copy(
+            name = "小林更新的抽纸",
+            clientModifiedAt = newerLocalTime,
+            updatedBy = "小林",
+        )
+        devA.db.withTransaction {
+            devA.db.itemDao().upsert(localEntity)
+            devA.db.syncOutboxDao().upsert(
+                app.shengxin.shopping.data.SyncOutboxEntity(
+                    tableName = SyncTables.ITEMS,
+                    recordId = localEntity.id,
+                    clientModifiedAt = newerLocalTime,
+                    deleted = false,
+                    payloadJson = SyncCodec.encodeItemData(localEntity),
+                    queuedAt = newerLocalTime,
+                )
+            )
+        }
+
+        // A 先只拉取：itemKeepLocal 不能被 B 较旧的改动覆盖，itemTakeRemote 应被更新为 B 的改动
+        assertTrue(devA.sync.pullOnly())
+        assertEquals("小林更新的抽纸", devA.db.itemDao().getById(itemKeepLocal.id)?.name)
+        assertTrue(devA.repo.getAllOutbox().any { it.recordId == itemKeepLocal.id })
+        assertEquals("妈妈改的牙膏", devA.db.itemDao().getById(itemTakeRemote.id)?.name)
+        assertEquals("妈妈", devA.db.itemDao().getById(itemTakeRemote.id)?.updatedBy)
+
+        // A 随后推送，较新的本地改动生效并同步到 B
+        assertTrue(devA.sync.syncNow())
+        assertTrue(devB.sync.syncNow())
+        assertEquals("小林更新的抽纸", devB.db.itemDao().getById(itemKeepLocal.id)?.name)
+        // 冲突推送：本地旧改动 (applied=false) 应自动拉取服务器更新版本覆盖并清空过期队列
+        val devC = createDevice()
+        devC.sync.register("dad", "password123", "爸爸")
+        devC.sync.joinFamily(invite.code)
+        assertTrue(devC.sync.syncNow())
+        val currentServerModified = devC.db.itemDao().getById(itemKeepLocal.id)!!.clientModifiedAt
+        // B 先推送一个更新版本
+        val newerOnServer = currentServerModified + 5_000L
+        val bNewer = devB.db.itemDao().getById(itemKeepLocal.id)!!.copy(
+            name = "妈妈最新抽纸",
+            clientModifiedAt = newerOnServer,
+            updatedBy = "妈妈",
+        )
+        devB.db.withTransaction {
+            devB.db.itemDao().upsert(bNewer)
+            devB.db.syncOutboxDao().upsert(
+                app.shengxin.shopping.data.SyncOutboxEntity(
+                    tableName = SyncTables.ITEMS,
+                    recordId = bNewer.id,
+                    clientModifiedAt = newerOnServer,
+                    deleted = false,
+                    payloadJson = SyncCodec.encodeItemData(bNewer),
+                    queuedAt = newerOnServer,
+                )
+            )
+        }
+        assertTrue(devB.sync.syncNow())
+        // C 本地写一个更早的时间戳再推送 -> 服务端返回 applied=false -> C 立即拉回“妈妈最新抽纸”
+        val olderOnC = currentServerModified + 1_000L
+        val cOlder = devC.db.itemDao().getById(itemKeepLocal.id)!!.copy(
+            name = "爸爸旧抽纸",
+            clientModifiedAt = olderOnC,
+            updatedBy = "爸爸",
+        )
+        devC.db.withTransaction {
+            devC.db.itemDao().upsert(cOlder)
+            devC.db.syncOutboxDao().upsert(
+                app.shengxin.shopping.data.SyncOutboxEntity(
+                    tableName = SyncTables.ITEMS,
+                    recordId = cOlder.id,
+                    clientModifiedAt = olderOnC,
+                    deleted = false,
+                    payloadJson = SyncCodec.encodeItemData(cOlder),
+                    queuedAt = olderOnC,
+                )
+            )
+        }
+        assertTrue(devC.sync.syncNow(pullAfterPush = false))
+        assertEquals("妈妈最新抽纸", devC.db.itemDao().getById(itemKeepLocal.id)?.name)
+        assertTrue(devC.repo.getAllOutbox().isEmpty())
+    }
+
+    @Test
+    fun pullCursorPaginatesAcrossMultiplePagesUntilHasMoreFalse() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice(pullPageLimit = 2)
+
+        devA.sync.register("alice", "password123", "小林")
+        devA.sync.createFamily("小林家")
+        waitUntil { !devA.sync.status.value.isSyncing && devA.sync.status.value.lastSyncedAtMs != null }
+        val invite = devA.sync.createInvite()
+
+        devB.sync.register("bob", "password123", "爸爸")
+        devB.sync.joinFamily(invite.code)
+        waitUntil { !devB.sync.status.value.isSyncing && devB.sync.status.value.lastSyncedAtMs != null }
+
+        // A 写入 3 个清单项（含 3 个商品 = 6 条记录）并推送
+        devA.repo.createItem("项1", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        devA.repo.createItem("项2", Category.WIPES, "包", CompareBasis.PER_PIECE, null, null)
+        devA.repo.createItem("项3", Category.TOOTHPASTE, "支", CompareBasis.PER_GRAM, null, null)
+        assertTrue(devA.sync.syncNow())
+
+        val pullsBefore = fakeServer.pullRequestCount.get()
+        assertTrue(devB.sync.pullOnly())
+        val pullsUsed = fakeServer.pullRequestCount.get() - pullsBefore
+
+        assertTrue(pullsUsed >= 3, "Expected at least 3 paginated pulls for 6 records with limit=2, got $pullsUsed")
+        assertEquals(6L, devB.repo.getLastServerSeq())
+        val pulledNames = devB.repo.observeItemSummaries().first().map { it.item.name }.toSet()
+        assertEquals(setOf("项1", "项2", "项3"), pulledNames)
+    }
+
+    @Test
+    fun offlineEditsWorkLocallyAndAutoUploadWhenNetworkRecovers() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice()
+        devA.sync.start()
+
+        devA.sync.register("alice", "password123", "小林")
+        devA.sync.createFamily("小林家")
+        waitUntil { !devA.sync.status.value.isSyncing && devA.sync.status.value.lastSyncedAtMs != null }
+        val invite = devA.sync.createInvite()
+
+        devB.sync.register("mom", "password123", "妈妈")
+        devB.sync.joinFamily(invite.code)
+
+        // A 断网
+        devA.network.setOnline(false)
+        waitUntil { devA.sync.status.value.showOfflineBanner }
+        assertFalse(devA.sync.status.value.isOnline)
+
+        // 断网期间本地照常新增和修改，清单行标待同步
+        val item = devA.repo.createItem("离线抽纸", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, BigDecimal("1.50"), null)
+        val summariesOffline = devA.repo.observeItemSummaries().first()
+        assertEquals(1, summariesOffline.size)
+        assertTrue(summariesOffline.single().hasPendingSync)
+        assertEquals(1, devA.repo.observePendingSyncInfo().first().pendingItemCount)
+
+        // 恢复网络后自动上传，离线提示自动消失，B 拉取得到同一清单项
+        devA.network.setOnline(true)
+        waitUntil { !devA.sync.status.value.showOfflineBanner && devA.repo.getAllOutbox().isEmpty() }
+
+        assertFalse(devA.repo.observeItemSummaries().first().single().hasPendingSync)
+        assertTrue(devB.sync.syncNow())
+        assertEquals("离线抽纸", devB.db.itemDao().getById(item.id)?.name)
+    }
+
+    @Test
+    fun preLoginLocalDataIsAdoptedIntoFamilyAndUploaded() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice()
+
+        // 登录前已有本机 local 数据
+        val localItem = devA.repo.createItem(
+            name = "本地已有抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            manualGood = BigDecimal("1.55"),
+            manualUsual = BigDecimal("1.79"),
+        )
+        devA.repo.saveQuote(
+            itemId = localItem.id,
+            productId = localItem.preferredProductId!!,
+            priceFen = 4590L,
+            spec = Spec(layers = 3, pulls = 130, packs = 24),
+            store = "京东自营",
+            link = "https://item.jd.com/10001.html",
+            screenshotPath = "/tmp/local-only.jpg",
+            croppedProductImagePath = null,
+        )
+        assertEquals(LOCAL_FAMILY_ID, devA.db.itemDao().getById(localItem.id)?.familyId)
+
+        // 注册并建家庭，local 数据自动归入家庭并上传
+        devA.sync.register("alice", "password123", "小林")
+        val family = devA.sync.createFamily("小林家")
+        assertTrue(devA.sync.syncNow())
+
+        assertEquals(family.id, devA.db.itemDao().getById(localItem.id)?.familyId)
+        assertEquals("小林", devA.db.itemDao().getById(localItem.id)?.updatedBy)
+
+        // 家人加入后能拉到登录前本机数据（且不含本机截图路径表）
+        val invite = devA.sync.createInvite()
+        devB.sync.register("mom", "password123", "妈妈")
+        devB.sync.joinFamily(invite.code)
+        assertTrue(devB.sync.syncNow())
+
+        val detailOnB = devB.repo.observeItemDetail(localItem.id).first()
+        assertNotNull(detailOnB)
+        assertEquals("本地已有抽纸", detailOnB.item.name)
+        assertEquals(4590L, detailOnB.latestQuote?.priceFen)
+        assertNull(detailOnB.screenshotPath)
+    }
+
+    @Test
+    fun foregroundWebSocketReceivesChangedEventAndDisconnectsInBackground() = runBlocking {
+        val devA = createDevice()
+        val devB = createDevice()
+        devA.sync.start()
+
+        devA.sync.register("alice", "password123", "小林")
+        devA.sync.createFamily("小林家")
+        waitUntil { !devA.sync.status.value.isSyncing && devA.sync.status.value.lastSyncedAtMs != null }
+        val invite = devA.sync.createInvite()
+
+        devB.sync.register("mom", "password123", "妈妈")
+        devB.sync.joinFamily(invite.code)
+
+        // A 进前台，自动连 WS
+        devA.sync.onForeground()
+        waitUntil { devA.sync.status.value.isWsConnected }
+
+        // B 推送一条新项，服务器经 WS 推 changed，A 自动拉取
+        devB.repo.createItem("WS实时同步牙膏", Category.TOOTHPASTE, "支", CompareBasis.PER_GRAM, BigDecimal("0.12"), null)
+        assertTrue(devB.sync.syncNow())
+
+        waitUntil { devA.repo.observeItemSummaries().first().any { it.item.name == "WS实时同步牙膏" } }
+
+        // A 退后台，断开 WS
+        devA.sync.onBackground()
+        waitUntil { !devA.sync.status.value.isWsConnected }
+    }
+
+    @Test
+    fun authLockoutInviteErrorsTokenRedactionAndLogoutClearLocalData() = runBlocking {
+        val dev = createDevice()
+        val session = dev.sync.register("alice", "password123", "小林")
+        assertFalse(session.toString().contains(session.token))
+
+        val family = dev.sync.createFamily("小林家")
+        val invite = dev.sync.createInvite()
+        assertEquals(6, invite.code.length)
+
+        val preview = dev.sync.previewInvite(invite.code.lowercase())
+        assertEquals(family.name, preview.familyName)
+        assertEquals("小林", preview.ownerNickname)
+
+        val invalidErr = assertFailsWith<ApiException> {
+            dev.sync.previewInvite("ZZZZZZ")
+        }
+        assertEquals(404, invalidErr.httpCode)
+        assertEquals("invite_invalid", invalidErr.errorCode)
+
+        // 写入数据后退出登录，清空全部本地表与会话
+        dev.repo.createItem("退出应清空", Category.TISSUE, "提", CompareBasis.PER_100_PULLS, null, null)
+        dev.sync.logout(clearLocalData = true)
+        assertNull(dev.store.session.value)
+        assertTrue(dev.repo.observeItemSummaries().first().isEmpty())
+        assertTrue(dev.repo.getAllOutbox().isEmpty())
+
+        // 错 5 次锁定返回 423 + retryAfterSeconds
+        repeat(4) {
+            val bad = assertFailsWith<ApiException> { dev.sync.login("alice", "wrongpass") }
+            assertEquals(401, bad.httpCode)
+            assertEquals("bad_credentials", bad.errorCode)
+        }
+        val locked = assertFailsWith<ApiException> { dev.sync.login("alice", "wrongpass") }
+        assertEquals(423, locked.httpCode)
+        assertEquals("locked", locked.errorCode)
+        assertEquals(300L, locked.retryAfterSeconds)
+    }
+
+    @Test
+    fun syncCodecRoundTripsAllFiveTablesWithExactCoreFieldNames() {
+        val now = Instant.ofEpochMilli(1766640000000L)
+        val item = app.shengxin.core.Item(
+            id = "item-1",
+            familyId = "fam-1",
+            clientModifiedAt = now,
+            serverSeq = 1L,
+            updatedBy = "小林",
+            name = "维达抽纸",
+            category = Category.TISSUE,
+            purchaseUnit = "提",
+            basis = CompareBasis.PER_100_PULLS,
+            preferredProductId = "prod-1",
+            alternateProductId = "prod-2",
+            manualGood = BigDecimal("1.55"),
+            manualUsual = BigDecimal("1.79"),
+            manualRestock = LocalDate.of(2026, 12, 30),
+        )
+        val itemJson = SyncCodec.parseJsonObject(SyncCodec.encodeItemData(item.toEntity()))
+        assertEquals("维达抽纸", itemJson.get("name").asString)
+        assertEquals("PER_100_PULLS", itemJson.get("basis").asString)
+        assertFalse(itemJson.has("familyId"))
+        assertFalse(itemJson.has("serverSeq"))
+        val decodedItem = SyncCodec.decodeItem(
+            SyncChangeDto(SyncTables.ITEMS, item.id, now.toEpochMilli(), false, itemJson, 1L, "小林"),
+            familyId = "fam-1",
+        ).toCore()
+        assertEquals(item, decodedItem)
+
+        val product = app.shengxin.core.Product(
+            id = "prod-1",
+            familyId = "fam-1",
+            clientModifiedAt = now,
+            serverSeq = 2L,
+            updatedBy = "小林",
+            brand = "维达",
+            name = "维达超韧",
+            spec = Spec(layers = 3, pulls = 130, packs = 24, lengthMm = 195, widthMm = 133),
+            barcode = "6901234567890",
+            image = null,
+            evidenceCardId = "card-1",
+            brandIcon = "vinda.png",
+        )
+        val prodJson = SyncCodec.parseJsonObject(SyncCodec.encodeProductData(product.toEntity()))
+        val decodedProduct = SyncCodec.decodeProduct(
+            SyncChangeDto(SyncTables.PRODUCTS, product.id, now.toEpochMilli(), false, prodJson, 2L, "小林"),
+            familyId = "fam-1",
+        ).toCore()
+        assertEquals(product, decodedProduct)
+
+        val quote = app.shengxin.core.Quote(
+            id = "quote-1",
+            familyId = "fam-1",
+            clientModifiedAt = now,
+            serverSeq = 3L,
+            updatedBy = "小林",
+            itemId = "item-1",
+            productId = "prod-1",
+            priceFen = 4590L,
+            spec = Spec(layers = 3, pulls = 130, packs = 24),
+            store = "京东自营",
+            link = "https://item.jd.com/1.html",
+            quotedAt = now,
+            recordedBy = "小林",
+        )
+        val quoteJson = SyncCodec.parseJsonObject(SyncCodec.encodeQuoteData(quote.toEntity()))
+        val decodedQuote = SyncCodec.decodeQuote(
+            SyncChangeDto(SyncTables.QUOTES, quote.id, now.toEpochMilli(), false, quoteJson, 3L, "小林"),
+            familyId = "fam-1",
+        ).toCore()
+        assertEquals(quote, decodedQuote)
+
+        val evidence = Evidence(
+            id = "ev-1",
+            familyId = "fam-1",
+            clientModifiedAt = now,
+            serverSeq = 4L,
+            updatedBy = "小林",
+            productId = "prod-1",
+            type = "执行标准",
+            status = EvidenceStatus.VERIFIED,
+            source = EvidenceSource.PACKAGING,
+            number = "GB/T 20808",
+            excerpt = "合格",
+            sourceLink = "https://std.samr.gov.cn",
+            officialOpenedAt = now,
+            checkedBy = "小林",
+            checkedOn = LocalDate.of(2026, 12, 24),
+            notes = "一致",
+        )
+        val evJson = SyncCodec.parseJsonObject(SyncCodec.encodeEvidenceData(evidence.toEntity()))
+        val decodedEv = SyncCodec.decodeEvidence(
+            SyncChangeDto(SyncTables.EVIDENCE, evidence.id, now.toEpochMilli(), false, evJson, 4L, "小林"),
+            familyId = "fam-1",
+        ).toCore()
+        assertEquals(evidence, decodedEv)
+
+        val purchase = Purchase(
+            id = "pur-1",
+            familyId = "fam-1",
+            clientModifiedAt = now,
+            serverSeq = 5L,
+            updatedBy = "小林",
+            itemId = "item-1",
+            productId = "prod-1",
+            spec = Spec(layers = 3, pulls = 130, packs = 24),
+            priceFen = 4590L,
+            quantity = 1,
+            unitPrice = BigDecimal("1.47"),
+            date = LocalDate.of(2026, 12, 24),
+            store = "京东自营",
+            recordedBy = "小林",
+        )
+        val purJson = SyncCodec.parseJsonObject(SyncCodec.encodePurchaseData(purchase.toEntity()))
+        val decodedPur = SyncCodec.decodePurchase(
+            SyncChangeDto(SyncTables.PURCHASES, purchase.id, now.toEpochMilli(), false, purJson, 5L, "小林"),
+            familyId = "fam-1",
+        ).toCore()
+        assertEquals(purchase, decodedPur)
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long = 4_000L, predicate: suspend () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            delay(40)
+        }
+        assertTrue(predicate(), "Timed out after ${timeoutMs}ms")
+    }
+}

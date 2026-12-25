@@ -32,9 +32,13 @@ import app.shengxin.shopping.ui.AppScreen
 import app.shengxin.shopping.ui.MainViewModel
 import app.shengxin.shopping.ui.QaFixtures
 import app.shengxin.shopping.ui.components.PaperToast
+import app.shengxin.shopping.ui.screens.FamilyInviteScreen
 import app.shengxin.shopping.ui.screens.ItemDetailScreen
 import app.shengxin.shopping.ui.screens.ItemFormScreen
 import app.shengxin.shopping.ui.screens.ItemListScreen
+import app.shengxin.shopping.ui.screens.JoinFamilyScreen
+import app.shengxin.shopping.ui.screens.LoginScreen
+import app.shengxin.shopping.ui.screens.ServerConfigDialog
 import app.shengxin.shopping.ui.screens.ShareTargetScreen
 import app.shengxin.shopping.ui.theme.PaperTheme
 
@@ -54,11 +58,22 @@ class MainActivity : ComponentActivity() {
             PaperTheme {
                 ShengxinRoot(
                     viewModel = viewModel,
-                    onCopyLink = ::copyToClipboard,
+                    onCopyText = ::copyToClipboard,
                     onOpenLink = ::openExternalUrl,
+                    onShareInvite = ::shareInviteText,
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onForeground()
+    }
+
+    override fun onStop() {
+        viewModel.onBackground()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -79,10 +94,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun copyToClipboard(link: String) {
+    private fun copyToClipboard(label: String, text: String, toast: String) {
         val clipboard = getSystemService(ClipboardManager::class.java)
-        clipboard.setPrimaryClip(ClipData.newPlainText("商品链接", link))
-        viewModel.showToast("已复制")
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        viewModel.showToast(toast)
     }
 
     private fun openExternalUrl(link: String) {
@@ -97,29 +112,108 @@ class MainActivity : ComponentActivity() {
             viewModel.showToast("无法打开链接")
         }
     }
+
+    private fun shareInviteText(familyName: String, code: String) {
+        val text = "加入「$familyName」的省心购物家庭邀请码：$code（48 小时内有效）"
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        val chooser = Intent.createChooser(sendIntent, "分享家庭邀请码")
+        runCatching { startActivity(chooser) }
+            .onFailure { viewModel.showToast("无法打开系统分享") }
+    }
 }
 
 @Composable
 private fun ShengxinRoot(
     viewModel: MainViewModel,
-    onCopyLink: (String) -> Unit,
+    onCopyText: (label: String, text: String, toast: String) -> Unit,
     onOpenLink: (String) -> Unit,
+    onShareInvite: (familyName: String, code: String) -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val summaries by viewModel.itemSummaries.collectAsStateWithLifecycle()
+    val pendingSyncInfo by viewModel.pendingSyncInfo.collectAsStateWithLifecycle()
     val detail by viewModel.itemDetail.collectAsStateWithLifecycle()
+    val session by viewModel.session.collectAsStateWithLifecycle()
+    val serverUrl by viewModel.serverUrl.collectAsStateWithLifecycle()
+    val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val serverCheck by viewModel.serverCheck.collectAsStateWithLifecycle()
+    val authForm by viewModel.authForm.collectAsStateWithLifecycle()
+    val joinFamilyState by viewModel.joinFamilyState.collectAsStateWithLifecycle()
+    val familyInviteState by viewModel.familyInviteState.collectAsStateWithLifecycle()
 
-    BackHandler(enabled = uiState.screen !is AppScreen.ItemList) {
+    var showListServerDialog by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = uiState.screen !is AppScreen.ItemList && uiState.screen !is AppScreen.Login) {
         viewModel.handleBack()
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         when (val screen = uiState.screen) {
+            is AppScreen.Login -> {
+                LoginScreen(
+                    formState = authForm,
+                    serverUrl = serverUrl,
+                    serverCheck = serverCheck,
+                    onSwitchMode = viewModel::switchAuthMode,
+                    onSubmitLogin = viewModel::submitLogin,
+                    onSubmitRegister = viewModel::submitRegister,
+                    onClearError = viewModel::clearAuthError,
+                    onCheckServer = viewModel::checkServerHealth,
+                    onSaveServerUrl = viewModel::saveServerUrl,
+                )
+            }
+
+            is AppScreen.JoinFamily -> {
+                val hint = session?.user?.nickname?.takeIf { it.isNotBlank() }?.let { "例：${it}家" } ?: "例：小林家"
+                JoinFamilyScreen(
+                    state = joinFamilyState,
+                    defaultFamilyNameHint = hint,
+                    onBack = viewModel::logoutFromJoinScreen,
+                    onCodeChange = viewModel::onInviteCodeChange,
+                    onJoin = viewModel::submitJoinFamily,
+                    onCreateFamily = viewModel::submitCreateFamily,
+                    onClearCreateError = viewModel::clearCreateFamilyError,
+                )
+            }
+
+            is AppScreen.FamilyInvite -> {
+                val currentSession = session
+                val family = currentSession?.family
+                if (family != null) {
+                    FamilyInviteScreen(
+                        family = family,
+                        currentUserId = currentSession.user.id,
+                        invite = currentSession.cachedInvite,
+                        uiState = familyInviteState,
+                        fromCreation = screen.fromCreation,
+                        onBack = { viewModel.handleBack() },
+                        onEnsureInviteLoaded = viewModel::ensureInviteLoaded,
+                        onRegenerateInvite = { viewModel.regenerateInvite(silentToast = false) },
+                        onCopyCode = { code -> onCopyText("家庭邀请码", code, "已复制邀请码") },
+                        onShareCode = onShareInvite,
+                        onProceedToList = { viewModel.handleBack() },
+                    )
+                }
+            }
+
             is AppScreen.ItemList -> {
                 ItemListScreen(
                     summaries = summaries,
                     onAddItem = { viewModel.openNewItem(forPendingShare = false) },
                     onSelectItem = { itemId -> viewModel.openItemDetail(itemId) },
+                    syncStatus = syncStatus,
+                    pendingSyncInfo = pendingSyncInfo,
+                    isAuthenticatedFamily = session?.family != null,
+                    onRetrySync = viewModel::triggerManualSync,
+                    onOpenFamilyInvite = viewModel::openFamilyInvite,
+                    onOpenServerConfig = {
+                        viewModel.checkServerHealth(null)
+                        showListServerDialog = true
+                    },
+                    onLogout = viewModel::logoutFromFamily,
                 )
             }
 
@@ -180,7 +274,7 @@ private fun ShengxinRoot(
                         onSwitchSlot = { alt -> viewModel.switchProductSlot(alt) },
                         onEditItem = { viewModel.openEditItem(currentDetail.item.id) },
                         onDeleteItem = { viewModel.deleteItem(currentDetail.item.id) },
-                        onCopyLink = onCopyLink,
+                        onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
                         onOpenLink = onOpenLink,
                         onSaveQuoteDraft = { fen, suspicious, spec, suspiciousSpecs, store, link, shotPath ->
                             viewModel.saveQuoteDraft(
@@ -233,7 +327,7 @@ private fun ShengxinRoot(
                             onSwitchSlot = {},
                             onEditItem = {},
                             onDeleteItem = {},
-                            onCopyLink = onCopyLink,
+                            onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
                             onOpenLink = onOpenLink,
                             onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
                             onConfirmDraft = { _, _, _, _, _ -> },
@@ -250,7 +344,7 @@ private fun ShengxinRoot(
                             onSwitchSlot = {},
                             onEditItem = {},
                             onDeleteItem = {},
-                            onCopyLink = onCopyLink,
+                            onCopyLink = { link -> onCopyText("商品链接", link, "已复制") },
                             onOpenLink = onOpenLink,
                             onSaveQuoteDraft = { _, _, _, _, _, _, _ -> },
                             onConfirmDraft = { _, _, _, _, _ -> },
@@ -259,6 +353,19 @@ private fun ShengxinRoot(
                     }
                 }
             }
+        }
+
+        if (showListServerDialog) {
+            ServerConfigDialog(
+                currentUrl = serverUrl,
+                checkState = serverCheck,
+                onDismiss = { showListServerDialog = false },
+                onTest = { url -> viewModel.checkServerHealth(url) },
+                onSave = { url ->
+                    viewModel.saveServerUrl(url)
+                    showListServerDialog = false
+                },
+            )
         }
 
         PaperToast(

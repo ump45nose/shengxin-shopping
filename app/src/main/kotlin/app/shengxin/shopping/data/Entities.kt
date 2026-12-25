@@ -196,6 +196,28 @@ data class LocalQuoteDraftEntity(
     val createdAt: Long,
 )
 
+// 本机私有表（不同步）：待推送同步队列，按 (tableName, recordId) 去重，与业务表同事务写入
+@Entity(
+    tableName = "sync_outbox",
+    primaryKeys = ["tableName", "recordId"],
+    indices = [Index("queuedAt")],
+)
+data class SyncOutboxEntity(
+    val tableName: String,
+    val recordId: String,
+    val clientModifiedAt: Long,
+    val deleted: Boolean,
+    val payloadJson: String,
+    val queuedAt: Long,
+)
+
+// 本机私有表（不同步）：保存拉取游标等同步元数据，与拉取写入同事务更新
+@Entity(tableName = "sync_metadata")
+data class SyncMetadataEntity(
+    @PrimaryKey val key: String,
+    val value: String,
+)
+
 data class QuoteDraft(
     val itemId: String,
     val productId: String,

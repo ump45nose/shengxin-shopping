@@ -1,6 +1,7 @@
 package app.shengxin.shopping.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,13 +19,21 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,10 +43,13 @@ import androidx.compose.ui.unit.sp
 import app.shengxin.core.EvidenceSummary
 import app.shengxin.core.Verdict
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.PendingSyncInfo
+import app.shengxin.shopping.sync.SyncStatusState
 import app.shengxin.shopping.ui.components.PaperButton
 import app.shengxin.shopping.ui.components.PaperIconButton
 import app.shengxin.shopping.ui.components.PaperSectionHeader
 import app.shengxin.shopping.ui.components.ProductThumbnail
+import app.shengxin.shopping.ui.formatTimeHm
 import app.shengxin.shopping.ui.formatUnitPrice
 import app.shengxin.shopping.ui.label
 import app.shengxin.shopping.ui.theme.PaperTokens
@@ -51,7 +63,17 @@ fun ItemListScreen(
     onAddItem: () -> Unit,
     onSelectItem: (String) -> Unit,
     modifier: Modifier = Modifier,
+    syncStatus: SyncStatusState? = null,
+    pendingSyncInfo: PendingSyncInfo = PendingSyncInfo(),
+    isAuthenticatedFamily: Boolean = false,
+    onRetrySync: () -> Unit = {},
+    onOpenFamilyInvite: () -> Unit = {},
+    onOpenServerConfig: () -> Unit = {},
+    onLogout: () -> Unit = {},
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val showOfflineBanner = isAuthenticatedFamily && syncStatus?.showOfflineBanner == true
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -59,11 +81,11 @@ fun ItemListScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // 顶栏（对齐设计稿 U1-list）
+        // 顶栏（对齐设计稿 U1-list & U11-list-offline）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -75,10 +97,112 @@ fun ItemListScreen(
                 color = PaperTokens.Foreground,
             )
             Spacer(Modifier.weight(1f))
+            if (isAuthenticatedFamily && syncStatus != null) {
+                PaperIconButton(
+                    icon = PcIconName.CLOUD,
+                    contentDescription = if (syncStatus.showOfflineBanner) "同步失败" else "同步状态",
+                    tint = if (syncStatus.showOfflineBanner) PaperTokens.Destructive else PaperTokens.MutedForeground,
+                    onClick = onRetrySync,
+                )
+            }
             PaperIconButton(
                 icon = PcIconName.PLUS,
                 contentDescription = "新建清单项",
                 onClick = onAddItem,
+            )
+            if (isAuthenticatedFamily) {
+                Box {
+                    PaperIconButton(
+                        icon = PcIconName.MORE,
+                        contentDescription = "更多",
+                        onClick = { menuExpanded = true },
+                    )
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        modifier = Modifier.background(PaperTokens.Popover),
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "家庭与邀请码",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.USERS, size = 16.dp, tint = PaperTokens.Foreground)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenFamilyInvite()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "立即同步",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.REFRESH, size = 16.dp, tint = PaperTokens.Foreground)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onRetrySync()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "服务器地址",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Foreground,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.SERVER, size = 16.dp, tint = PaperTokens.Foreground)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenServerConfig()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "退出登录",
+                                    fontFamily = PaperTokens.UiFont,
+                                    fontSize = 14.sp,
+                                    color = PaperTokens.Destructive,
+                                )
+                            },
+                            leadingIcon = {
+                                PcIcon(name = PcIconName.CLOSE, size = 16.dp, tint = PaperTokens.Destructive)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onLogout()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showOfflineBanner && syncStatus != null) {
+            OfflineSyncBanner(
+                reason = syncStatus.errorReason ?: "网络已断开",
+                pendingSyncInfo = pendingSyncInfo,
+                errorSinceMs = syncStatus.errorSinceMs,
+                isSyncing = syncStatus.isSyncing,
+                onRetry = onRetrySync,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
             )
         }
 
@@ -111,6 +235,88 @@ fun ItemListScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun OfflineSyncBanner(
+    reason: String,
+    pendingSyncInfo: PendingSyncInfo,
+    errorSinceMs: Long?,
+    isSyncing: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val subLine = if (pendingSyncInfo.pendingItemCount > 0) {
+        val sinceMs = pendingSyncInfo.oldestQueuedAtMs ?: errorSinceMs
+        val sinceSuffix = sinceMs?.let { " · ${formatTimeHm(it)} 起" }.orEmpty()
+        "${pendingSyncInfo.pendingItemCount} 项待同步$sinceSuffix"
+    } else {
+        "本地照常增删改 · 恢复后自动同步"
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+            .background(PaperTokens.Destructive.copy(alpha = 0.08f))
+            .border(
+                width = 1.dp,
+                color = PaperTokens.Destructive.copy(alpha = 0.24f),
+                shape = RoundedCornerShape(PaperTokens.RadiusMd),
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        PcIcon(
+            name = PcIconName.WARNING,
+            size = 18.dp,
+            tint = PaperTokens.Destructive,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "同步失败 · $reason",
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                color = PaperTokens.Destructive,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+            Text(
+                text = subLine,
+                fontFamily = PaperTokens.UiFont,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = PaperTokens.Destructive.copy(alpha = 0.80f),
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .height(36.dp)
+                .clip(RoundedCornerShape(PaperTokens.RadiusMd))
+                .clickable(enabled = !isSyncing, role = Role.Button, onClick = onRetry)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            PcIcon(
+                name = PcIconName.REFRESH,
+                size = 15.dp,
+                tint = PaperTokens.Foreground,
+            )
+            Text(
+                text = if (isSyncing) "重试中" else "重试",
+                fontFamily = PaperTokens.UiFont,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                color = PaperTokens.Foreground,
+            )
         }
     }
 }
@@ -290,7 +496,15 @@ private fun PendingSummarySubline(
                     color = PaperTokens.MutedForeground,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
+            if (summary.hasPendingSync) {
+                PcIcon(
+                    name = PcIconName.UPLOAD,
+                    size = 13.dp,
+                    tint = PaperTokens.MutedForeground,
+                    contentDescription = "待同步",
                 )
             }
         }
@@ -303,7 +517,7 @@ private fun PendingSummarySubline(
                 color = PaperTokens.MutedForeground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }
     }
@@ -353,13 +567,27 @@ private fun SummarySubline(summary: ItemSummary) {
         }
     }
 
-    Text(
-        text = subText,
-        fontFamily = PaperTokens.UiFont,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
-    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = subText,
+            fontFamily = PaperTokens.UiFont,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (summary.hasPendingSync) {
+            PcIcon(
+                name = PcIconName.UPLOAD,
+                size = 13.dp,
+                tint = PaperTokens.MutedForeground,
+                contentDescription = "待同步",
+            )
+        }
+    }
 }

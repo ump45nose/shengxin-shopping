@@ -14,6 +14,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val quoteTimeFormat = DateTimeFormatter.ofPattern("MM/dd HH:mm")
+private val hmTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
 private val wholeNumberFormat = DecimalFormat("#,##0")
 private val decimalNumberFormat = DecimalFormat("#,##0.##")
 
@@ -53,6 +54,14 @@ fun formatDeltaVsGood(unitPrice: BigDecimal, goodLine: BigDecimal): Pair<String,
 
 fun formatQuoteTime(instant: Instant): String =
     instant.atZone(ZoneId.systemDefault()).format(quoteTimeFormat)
+
+fun formatTimeHm(epochMillis: Long): String =
+    Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(hmTimeFormat)
+
+fun formatItemModifiedLine(updatedBy: String, clientModifiedAt: Instant): String {
+    val actor = updatedBy.trim().ifEmpty { "我" }
+    return "$actor · ${formatQuoteTime(clientModifiedAt)} 修改"
+}
 
 fun formatTotalAmount(totalAmount: BigDecimal, basis: CompareBasis): String {
     val formatted = if (basis == CompareBasis.PER_SQUARE_METER_SINGLE_LAYER) {

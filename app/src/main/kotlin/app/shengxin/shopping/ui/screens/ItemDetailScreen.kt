@@ -85,6 +85,7 @@ import app.shengxin.shopping.ui.components.rememberLocalImageBitmap
 import app.shengxin.shopping.ui.computeRulerPosition
 import app.shengxin.shopping.ui.formatDeltaVsGood
 import app.shengxin.shopping.ui.formatFenToYuan
+import app.shengxin.shopping.ui.formatItemModifiedLine
 import app.shengxin.shopping.ui.formatQuoteTime
 import app.shengxin.shopping.ui.formatTotalAmount
 import app.shengxin.shopping.ui.formatUnitPrice
@@ -462,7 +463,7 @@ fun ItemDetailScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(start = 16.dp, end = 16.dp, top = 0.dp),
             ) {
-                // 商品头：64dp 主图 + 28sp 衬线名称
+                // 商品头：64dp 主图 + 28sp 衬线名称 + 最近修改人小字
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -473,14 +474,24 @@ fun ItemDetailScreen(
                         size = 64.dp,
                         cornerRadius = PaperTokens.RadiusLg,
                     )
-                    Text(
-                        text = item.name,
-                        fontFamily = PaperTokens.DisplayFont,
-                        fontWeight = FontWeight.Normal,
-                        fontSize = 28.sp,
-                        lineHeight = 33.sp,
-                        color = PaperTokens.Foreground,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = item.name,
+                            fontFamily = PaperTokens.DisplayFont,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 28.sp,
+                            lineHeight = 33.sp,
+                            color = PaperTokens.Foreground,
+                        )
+                        Text(
+                            text = formatItemModifiedLine(item.updatedBy, item.clientModifiedAt),
+                            fontFamily = PaperTokens.UiFont,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = PaperTokens.MutedForeground,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
                 }
 
                 // 首选 / 备用 胶囊 + 证据状态汇总

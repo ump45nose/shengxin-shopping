@@ -16,8 +16,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PurchaseEntity::class,
         LocalQuoteMediaEntity::class,
         LocalQuoteDraftEntity::class,
+        SyncOutboxEntity::class,
+        SyncMetadataEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class ShengxinDatabase : RoomDatabase() {
@@ -28,6 +30,8 @@ abstract class ShengxinDatabase : RoomDatabase() {
     abstract fun purchaseDao(): PurchaseDao
     abstract fun localQuoteMediaDao(): LocalQuoteMediaDao
     abstract fun localQuoteDraftDao(): LocalQuoteDraftDao
+    abstract fun syncOutboxDao(): SyncOutboxDao
+    abstract fun syncMetadataDao(): SyncMetadataDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -166,10 +170,38 @@ abstract class ShengxinDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_outbox` (
+                        `tableName` TEXT NOT NULL,
+                        `recordId` TEXT NOT NULL,
+                        `clientModifiedAt` INTEGER NOT NULL,
+                        `deleted` INTEGER NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `queuedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`tableName`, `recordId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_queuedAt` ON `sync_outbox` (`queuedAt`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_metadata` (
+                        `key` TEXT NOT NULL,
+                        `value` TEXT NOT NULL,
+                        PRIMARY KEY(`key`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun open(context: Context): ShengxinDatabase = Room.databaseBuilder(
             context.applicationContext,
             ShengxinDatabase::class.java,
             "shengxin_local.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
     }
 }

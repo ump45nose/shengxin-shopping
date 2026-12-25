@@ -17,8 +17,17 @@ interface ItemDao {
     @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ItemEntity?
 
+    @Query("SELECT * FROM items WHERE familyId = :familyId")
+    suspend fun getAllByFamilyId(familyId: String): List<ItemEntity>
+
+    @Query("UPDATE items SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
+    suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ItemEntity)
+
+    @Query("DELETE FROM items")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -29,8 +38,17 @@ interface ProductDao {
     @Query("SELECT * FROM products WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ProductEntity?
 
+    @Query("SELECT * FROM products WHERE familyId = :familyId")
+    suspend fun getAllByFamilyId(familyId: String): List<ProductEntity>
+
+    @Query("UPDATE products SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
+    suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ProductEntity)
+
+    @Query("DELETE FROM products")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -47,8 +65,17 @@ interface QuoteDao {
     @Query("SELECT * FROM quotes WHERE itemId = :itemId AND productId = :productId AND deleted = 0 ORDER BY quotedAt DESC, clientModifiedAt DESC LIMIT 1")
     suspend fun getLatestByItemAndProduct(itemId: String, productId: String): QuoteEntity?
 
+    @Query("SELECT * FROM quotes WHERE familyId = :familyId")
+    suspend fun getAllByFamilyId(familyId: String): List<QuoteEntity>
+
+    @Query("UPDATE quotes SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
+    suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: QuoteEntity)
+
+    @Query("DELETE FROM quotes")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -59,8 +86,20 @@ interface EvidenceDao {
     @Query("SELECT * FROM evidence WHERE productId = :productId AND deleted = 0")
     fun observeByProduct(productId: String): Flow<List<EvidenceEntity>>
 
+    @Query("SELECT * FROM evidence WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): EvidenceEntity?
+
+    @Query("SELECT * FROM evidence WHERE familyId = :familyId")
+    suspend fun getAllByFamilyId(familyId: String): List<EvidenceEntity>
+
+    @Query("UPDATE evidence SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
+    suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: EvidenceEntity)
+
+    @Query("DELETE FROM evidence")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -71,8 +110,20 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchases WHERE itemId = :itemId AND deleted = 0 ORDER BY date DESC, clientModifiedAt DESC")
     fun observeByItem(itemId: String): Flow<List<PurchaseEntity>>
 
+    @Query("SELECT * FROM purchases WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): PurchaseEntity?
+
+    @Query("SELECT * FROM purchases WHERE familyId = :familyId")
+    suspend fun getAllByFamilyId(familyId: String): List<PurchaseEntity>
+
+    @Query("UPDATE purchases SET serverSeq = :serverSeq WHERE id = :id AND clientModifiedAt = :clientModifiedAt")
+    suspend fun updateServerSeqIfUnchanged(id: String, clientModifiedAt: Long, serverSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: PurchaseEntity)
+
+    @Query("DELETE FROM purchases")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -85,6 +136,9 @@ interface LocalQuoteMediaDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: LocalQuoteMediaEntity)
+
+    @Query("DELETE FROM local_quote_media")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -106,4 +160,43 @@ interface LocalQuoteDraftDao {
 
     @Query("DELETE FROM local_quote_drafts WHERE itemId = :itemId")
     suspend fun deleteByItem(itemId: String)
+
+    @Query("DELETE FROM local_quote_drafts")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface SyncOutboxDao {
+    @Query("SELECT * FROM sync_outbox ORDER BY queuedAt ASC, clientModifiedAt ASC")
+    fun observeAll(): Flow<List<SyncOutboxEntity>>
+
+    @Query("SELECT * FROM sync_outbox ORDER BY queuedAt ASC, clientModifiedAt ASC")
+    suspend fun getAll(): List<SyncOutboxEntity>
+
+    @Query("SELECT * FROM sync_outbox ORDER BY queuedAt ASC, clientModifiedAt ASC LIMIT :limit")
+    suspend fun getBatch(limit: Int): List<SyncOutboxEntity>
+
+    @Query("SELECT * FROM sync_outbox WHERE tableName = :tableName AND recordId = :recordId LIMIT 1")
+    suspend fun get(tableName: String, recordId: String): SyncOutboxEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SyncOutboxEntity)
+
+    @Query("DELETE FROM sync_outbox WHERE tableName = :tableName AND recordId = :recordId AND clientModifiedAt = :clientModifiedAt")
+    suspend fun deleteIfVersionMatches(tableName: String, recordId: String, clientModifiedAt: Long): Int
+
+    @Query("DELETE FROM sync_outbox")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface SyncMetadataDao {
+    @Query("SELECT value FROM sync_metadata WHERE `key` = :key LIMIT 1")
+    suspend fun get(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(entity: SyncMetadataEntity)
+
+    @Query("DELETE FROM sync_metadata")
+    suspend fun deleteAll()
 }

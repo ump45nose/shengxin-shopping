@@ -106,12 +106,13 @@ class DatabaseMigrationTest {
             rawDb.close()
         }
 
-        // 2. 用 Room v4 打开并执行 MIGRATION_3_4（Room 会自动校验 v4 完整表结构和复合主键）
+        // 2. 用 Room v5 打开并依次执行 MIGRATION_3_4、MIGRATION_4_5
         val migratedDb = Room.databaseBuilder(context, ShengxinDatabase::class.java, dbName)
             .addMigrations(
                 ShengxinDatabase.MIGRATION_1_2,
                 ShengxinDatabase.MIGRATION_2_3,
                 ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
             )
             .allowMainThreadQueries()
             .build()
@@ -231,6 +232,7 @@ class DatabaseMigrationTest {
                 ShengxinDatabase.MIGRATION_1_2,
                 ShengxinDatabase.MIGRATION_2_3,
                 ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
             )
             .allowMainThreadQueries()
             .build()
@@ -241,6 +243,135 @@ class DatabaseMigrationTest {
             assertNotNull(detail)
             assertEquals("抽纸", detail.item.name)
             assertNull(detail.pendingDraft)
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun migratesV4ToV5WithoutDataLossAndSupportsSyncOutboxAndAdoption() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "shengxin_migration_v4_v5_${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val nowMs = 1766640000000L
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            createV4Schema(rawDb)
+            rawDb.execSQL(
+                """
+                INSERT INTO `products` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `brand`, `name`, `barcode`, `image`, `evidenceCardId`, `brandIcon`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('prod-pref', 'local', $nowMs, NULL, '我', 0, '维达', '维达超韧抽纸', NULL, '/tmp/thumb.jpg', NULL, NULL, 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                    ('prod-alt',  'local', $nowMs, NULL, '我', 0, '清风', '清风备用抽纸', NULL, NULL, NULL, NULL, 4, 100, 20, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `items` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `name`, `category`, `purchaseUnit`, `basis`,
+                    `preferredProductId`, `alternateProductId`, `manualGood`, `manualUsual`, `manualRestock`
+                ) VALUES
+                    ('item-v4', 'local', $nowMs, NULL, '我', 0, '维达超韧抽纸', 'TISSUE', '提', 'PER_100_PULLS', 'prod-pref', 'prod-alt', '1.55', '1.79', NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `quotes` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `itemId`, `productId`, `priceFen`, `store`, `link`, `quotedAt`, `recordedBy`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('quote-v4', 'local', $nowMs, NULL, '我', 0, 'item-v4', 'prod-pref', 4590, '京东自营', 'https://item.jd.com/1.html', $nowMs, '我', 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `evidence` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `productId`, `type`, `status`, `source`, `number`, `excerpt`, `sourceLink`,
+                    `officialOpenedAt`, `checkedBy`, `checkedOn`, `notes`
+                ) VALUES
+                    ('ev-v4', 'local', $nowMs, NULL, '我', 0, 'prod-pref', '执行标准', 'VERIFIED', 'PACKAGING', 'GB/T 20808', '合格', 'https://std.samr.gov.cn', $nowMs, '我', '2026-12-24', NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `purchases` (
+                    `id`, `familyId`, `clientModifiedAt`, `serverSeq`, `updatedBy`, `deleted`,
+                    `itemId`, `productId`, `priceFen`, `quantity`, `unitPrice`, `date`, `store`, `recordedBy`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('pur-v4', 'local', $nowMs, NULL, '我', 0, 'item-v4', 'prod-pref', 4590, 1, '1.47', '2026-12-24', '京东自营', '我', 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `local_quote_media` (`quoteId`, `screenshotPath`)
+                VALUES ('quote-v4', '/tmp/v4-shot.jpg')
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `local_quote_drafts` (
+                    `itemId`, `productId`, `priceFen`, `priceSuspicious`, `priceSuspiciousReason`,
+                    `specSuspicious`, `store`, `link`, `screenshotPath`, `thumbnailPath`, `createdAt`,
+                    `spec_layers`, `spec_pulls`, `spec_packs`, `spec_packsPerUnit`, `spec_quantity`,
+                    `spec_lengthMm`, `spec_widthMm`, `spec_grams`, `spec_milliliters`, `spec_pieces`
+                ) VALUES
+                    ('item-v4', 'prod-pref', 1800, 1, '待确认', '', '拼多多', NULL, '/tmp/d1.jpg', NULL, $nowMs, 3, 130, 24, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                    ('item-v4', 'prod-alt',  2200, 0, NULL,     '', '淘宝',   NULL, NULL,         NULL, $nowMs, 4, 100, 20, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """.trimIndent()
+            )
+            rawDb.version = 4
+        } finally {
+            rawDb.close()
+        }
+
+        val migratedDb = Room.databaseBuilder(context, ShengxinDatabase::class.java, dbName)
+            .addMigrations(
+                ShengxinDatabase.MIGRATION_1_2,
+                ShengxinDatabase.MIGRATION_2_3,
+                ShengxinDatabase.MIGRATION_3_4,
+                ShengxinDatabase.MIGRATION_4_5,
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val repo = ShengxinRepository(migratedDb)
+            val prefDetail = repo.observeItemDetail("item-v4", useAlternate = false).first()
+            val altDetail = repo.observeItemDetail("item-v4", useAlternate = true).first()
+            assertNotNull(prefDetail)
+            assertNotNull(altDetail)
+            assertEquals("维达超韧抽纸", prefDetail.item.name)
+            assertEquals(4590L, prefDetail.latestQuote?.priceFen)
+            assertEquals("/tmp/v4-shot.jpg", prefDetail.screenshotPath)
+            assertEquals(1800L, prefDetail.pendingDraft?.priceFen)
+            assertEquals(2200L, altDetail.pendingDraft?.priceFen)
+            assertEquals(1, prefDetail.evidence.size)
+            assertEquals(1, prefDetail.purchases.size)
+            assertTrue(repo.getAllOutbox().isEmpty())
+            assertEquals(0L, repo.getLastServerSeq())
+
+            // 升级后将原有 local 数据归入家庭并全部入待推送队列，本机草稿与截图不受影响
+            val adoptedCount = repo.adoptLocalDataIntoFamily("fam-99", "小林")
+            assertEquals(6, adoptedCount) // 2 products + 1 item + 1 quote + 1 evidence + 1 purchase
+            val outbox = repo.getAllOutbox()
+            assertEquals(6, outbox.size)
+            assertEquals("fam-99", migratedDb.itemDao().getById("item-v4")?.familyId)
+            assertEquals("小林", migratedDb.itemDao().getById("item-v4")?.updatedBy)
+            assertEquals(1800L, repo.observeItemDetail("item-v4", useAlternate = false).first()?.pendingDraft?.priceFen)
+            assertEquals(2200L, repo.observeItemDetail("item-v4", useAlternate = true).first()?.pendingDraft?.priceFen)
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)
@@ -271,5 +402,10 @@ class DatabaseMigrationTest {
         db.execSQL("CREATE TABLE IF NOT EXISTS `local_quote_drafts` (`itemId` TEXT NOT NULL, `productId` TEXT NOT NULL, `priceFen` INTEGER, `priceSuspicious` INTEGER NOT NULL, `priceSuspiciousReason` TEXT, `specSuspicious` TEXT NOT NULL, `store` TEXT, `link` TEXT, `screenshotPath` TEXT, `thumbnailPath` TEXT, `createdAt` INTEGER NOT NULL, `spec_layers` INTEGER, `spec_pulls` INTEGER, `spec_packs` INTEGER, `spec_packsPerUnit` INTEGER, `spec_quantity` INTEGER, `spec_lengthMm` INTEGER, `spec_widthMm` INTEGER, `spec_grams` INTEGER, `spec_milliliters` INTEGER, `spec_pieces` INTEGER, PRIMARY KEY(`itemId`))")
         db.execSQL("CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY, identity_hash TEXT)")
         db.execSQL("INSERT OR REPLACE INTO room_master_table (id, identity_hash) VALUES(42, 'ac87c92207f5eba259b894c2120983c9')")
+    }
+
+    private fun createV4Schema(db: SQLiteDatabase) {
+        createV1Tables(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS `local_quote_drafts` (`itemId` TEXT NOT NULL, `productId` TEXT NOT NULL, `priceFen` INTEGER, `priceSuspicious` INTEGER NOT NULL, `priceSuspiciousReason` TEXT, `specSuspicious` TEXT NOT NULL, `store` TEXT, `link` TEXT, `screenshotPath` TEXT, `thumbnailPath` TEXT, `createdAt` INTEGER NOT NULL, `spec_layers` INTEGER, `spec_pulls` INTEGER, `spec_packs` INTEGER, `spec_packsPerUnit` INTEGER, `spec_quantity` INTEGER, `spec_lengthMm` INTEGER, `spec_widthMm` INTEGER, `spec_grams` INTEGER, `spec_milliliters` INTEGER, `spec_pieces` INTEGER, PRIMARY KEY(`itemId`, `productId`))")
     }
 }

@@ -17,6 +17,7 @@ import app.shengxin.shopping.ShengxinApp
 import app.shengxin.shopping.data.ImageStorage
 import app.shengxin.shopping.data.ItemDetailData
 import app.shengxin.shopping.data.ItemSummary
+import app.shengxin.shopping.data.PendingSyncInfo
 import app.shengxin.shopping.data.ShengxinRepository
 import app.shengxin.shopping.data.extractSuspiciousSpecFields
 import app.shengxin.shopping.data.isAutoConfirmable
@@ -24,7 +25,18 @@ import app.shengxin.shopping.share.OcrEngine
 import app.shengxin.shopping.share.QaScreenRoute
 import app.shengxin.shopping.share.ShareIntentParser
 import app.shengxin.shopping.share.SharePayload
+import app.shengxin.shopping.sync.ApiException
+import app.shengxin.shopping.sync.AuthSession
+import app.shengxin.shopping.sync.DEFAULT_SERVER_URL
+import app.shengxin.shopping.sync.NetworkException
+import app.shengxin.shopping.sync.SyncManager
+import app.shengxin.shopping.sync.SyncStatusState
+import app.shengxin.shopping.ui.screens.AuthErrorTarget
+import app.shengxin.shopping.ui.screens.AuthFormState
+import app.shengxin.shopping.ui.screens.FamilyInviteUiState
+import app.shengxin.shopping.ui.screens.JoinFamilyUiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,6 +54,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface AppScreen {
+    data object Login : AppScreen
+    data object JoinFamily : AppScreen
+    data class FamilyInvite(val fromCreation: Boolean = false) : AppScreen
     data object ItemList : AppScreen
     data class ItemForm(
         val editingItemId: String? = null,
@@ -56,6 +71,13 @@ sealed interface AppScreen {
     ) : AppScreen
 
     data class QaPreview(val route: QaScreenRoute) : AppScreen
+}
+
+sealed interface ServerCheckState {
+    data object Idle : ServerCheckState
+    data object Checking : ServerCheckState
+    data class Ok(val version: String) : ServerCheckState
+    data class Failed(val reason: String) : ServerCheckState
 }
 
 data class PendingShareState(
@@ -80,18 +102,44 @@ class MainViewModel internal constructor(
     application: Application,
     private val repository: ShengxinRepository,
     private val ocrEngine: OcrEngine?,
+    private val syncManager: SyncManager? = null,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
         repository = (application as ShengxinApp).repository,
         ocrEngine = OcrEngine(application),
+        syncManager = (application as ShengxinApp).syncManager,
     )
 
-    private val _uiState = MutableStateFlow(AppUiState())
+    private val _uiState = MutableStateFlow(AppUiState(screen = initialScreenFor(syncManager)))
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     val itemSummaries: StateFlow<List<ItemSummary>> = repository.observeItemSummaries()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val pendingSyncInfo: StateFlow<PendingSyncInfo> = repository.observePendingSyncInfo()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PendingSyncInfo())
+
+    val session: StateFlow<AuthSession?> = syncManager?.sessionStore?.session
+        ?: MutableStateFlow<AuthSession?>(null).asStateFlow()
+
+    val serverUrl: StateFlow<String> = syncManager?.sessionStore?.serverUrl
+        ?: MutableStateFlow(DEFAULT_SERVER_URL).asStateFlow()
+
+    val syncStatus: StateFlow<SyncStatusState> = syncManager?.status
+        ?: MutableStateFlow(SyncStatusState()).asStateFlow()
+
+    private val _serverCheck = MutableStateFlow<ServerCheckState>(ServerCheckState.Idle)
+    val serverCheck: StateFlow<ServerCheckState> = _serverCheck.asStateFlow()
+
+    private val _authForm = MutableStateFlow(AuthFormState())
+    val authForm: StateFlow<AuthFormState> = _authForm.asStateFlow()
+
+    private val _joinFamilyState = MutableStateFlow(JoinFamilyUiState())
+    val joinFamilyState: StateFlow<JoinFamilyUiState> = _joinFamilyState.asStateFlow()
+
+    private val _familyInviteState = MutableStateFlow(FamilyInviteUiState())
+    val familyInviteState: StateFlow<FamilyInviteUiState> = _familyInviteState.asStateFlow()
 
     private val detailRequest = MutableStateFlow<Pair<String, Boolean>?>(null)
 
@@ -106,12 +154,357 @@ class MainViewModel internal constructor(
     private val draftMutex = Mutex()
     private val draftSeqCounter = AtomicLong(0L)
     private val latestDraftSeq = ConcurrentHashMap<Pair<String, Boolean>, Long>()
+    private var inviteLookupJob: Job? = null
+    private var serverCheckJob: Job? = null
+    private var deferredShare: SharePayload? = null
+
+    init {
+        if (syncManager != null) {
+            viewModelScope.launch {
+                syncManager.status.collect { st ->
+                    if (st.sessionExpired && _uiState.value.screen !is AppScreen.Login) {
+                        val hadFamily = syncManager.sessionStore.session.value?.family != null
+                        syncManager.logout(clearLocalData = hadFamily)
+                        detailRequest.value = null
+                        _joinFamilyState.value = JoinFamilyUiState()
+                        _authForm.value = AuthFormState()
+                        _uiState.update { it.copy(screen = AppScreen.Login, pendingShare = null) }
+                        showToast("登录已失效，请重新登录")
+                    }
+                }
+            }
+        }
+    }
 
     private fun nextDraftSeq(itemId: String, useAlternate: Boolean): Long {
         val seq = draftSeqCounter.incrementAndGet()
         latestDraftSeq[itemId to useAlternate] = seq
         return seq
     }
+
+    // ---- 生命周期 & 同步 ----
+
+    fun onForeground() {
+        syncManager?.onForeground()
+    }
+
+    fun onBackground() {
+        syncManager?.onBackground()
+    }
+
+    fun triggerManualSync() {
+        val manager = syncManager ?: return
+        viewModelScope.launch {
+            val ok = manager.syncNow(pullAfterPush = true)
+            if (ok) {
+                showToast("已同步")
+            }
+        }
+    }
+
+    fun checkServerHealth(overrideUrl: String? = null) {
+        val manager = syncManager ?: return
+        serverCheckJob?.cancel()
+        serverCheckJob = viewModelScope.launch {
+            _serverCheck.value = ServerCheckState.Checking
+            val result = manager.checkHealthz(overrideUrl)
+            _serverCheck.value = result.fold(
+                onSuccess = { resp ->
+                    if (resp.ok) ServerCheckState.Ok(resp.version)
+                    else ServerCheckState.Failed("服务状态异常")
+                },
+                onFailure = { err ->
+                    ServerCheckState.Failed(err.message ?: "无法连接")
+                },
+            )
+        }
+    }
+
+    fun saveServerUrl(normalizedUrl: String) {
+        val manager = syncManager ?: return
+        manager.sessionStore.setServerUrl(normalizedUrl)
+        showToast("已保存服务器地址")
+        checkServerHealth(normalizedUrl)
+        if (manager.sessionStore.session.value?.family != null) {
+            manager.disconnectWebSocket(cancelReconnect = true)
+            manager.onForeground()
+        }
+    }
+
+    // ---- 登录 & 注册 ----
+
+    fun switchAuthMode(registerMode: Boolean) {
+        _authForm.update {
+            it.copy(
+                isRegisterMode = registerMode,
+                errorTarget = null,
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun clearAuthError() {
+        _authForm.update { it.copy(errorTarget = null, errorMessage = null) }
+    }
+
+    fun submitLogin(account: String, password: String) {
+        val manager = syncManager ?: return
+        if (_authForm.value.isSubmitting) return
+        viewModelScope.launch {
+            _authForm.update { it.copy(isSubmitting = true, errorTarget = null, errorMessage = null) }
+            try {
+                val auth = manager.login(account, password)
+                _authForm.value = AuthFormState()
+                _joinFamilyState.value = JoinFamilyUiState()
+                if (auth.family != null) {
+                    enterListOrDeferredShare()
+                } else {
+                    _uiState.update { it.copy(screen = AppScreen.JoinFamily) }
+                }
+            } catch (e: ApiException) {
+                val target = when (e.errorCode) {
+                    "invalid_input" -> AuthErrorTarget.ACCOUNT
+                    else -> AuthErrorTarget.PASSWORD
+                }
+                _authForm.update {
+                    it.copy(isSubmitting = false, errorTarget = target, errorMessage = e.message)
+                }
+            } catch (e: NetworkException) {
+                _authForm.update {
+                    it.copy(isSubmitting = false, errorTarget = AuthErrorTarget.PASSWORD, errorMessage = e.message)
+                }
+            } catch (e: Exception) {
+                _authForm.update {
+                    it.copy(
+                        isSubmitting = false,
+                        errorTarget = AuthErrorTarget.PASSWORD,
+                        errorMessage = e.message ?: "登录失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun submitRegister(account: String, password: String, nickname: String) {
+        val manager = syncManager ?: return
+        if (_authForm.value.isSubmitting) return
+        viewModelScope.launch {
+            _authForm.update { it.copy(isSubmitting = true, errorTarget = null, errorMessage = null) }
+            try {
+                manager.register(account, password, nickname)
+                _authForm.value = AuthFormState()
+                _joinFamilyState.value = JoinFamilyUiState()
+                _uiState.update { it.copy(screen = AppScreen.JoinFamily) }
+            } catch (e: ApiException) {
+                val target = when (e.errorCode) {
+                    "account_taken" -> AuthErrorTarget.ACCOUNT
+                    "invalid_input" -> AuthErrorTarget.ACCOUNT
+                    else -> AuthErrorTarget.PASSWORD
+                }
+                _authForm.update {
+                    it.copy(isSubmitting = false, errorTarget = target, errorMessage = e.message)
+                }
+            } catch (e: NetworkException) {
+                _authForm.update {
+                    it.copy(isSubmitting = false, errorTarget = AuthErrorTarget.PASSWORD, errorMessage = e.message)
+                }
+            } catch (e: Exception) {
+                _authForm.update {
+                    it.copy(
+                        isSubmitting = false,
+                        errorTarget = AuthErrorTarget.PASSWORD,
+                        errorMessage = e.message ?: "注册失败",
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- 家庭创建、邀请码与加入 ----
+
+    fun onInviteCodeChange(cleanedCode: String) {
+        inviteLookupJob?.cancel()
+        if (cleanedCode.length < 6) {
+            _joinFamilyState.update {
+                it.copy(
+                    code = cleanedCode,
+                    isLookingUp = false,
+                    preview = null,
+                    inviteError = null,
+                )
+            }
+            return
+        }
+        val manager = syncManager ?: return
+        _joinFamilyState.update {
+            it.copy(
+                code = cleanedCode,
+                isLookingUp = true,
+                preview = null,
+                inviteError = null,
+            )
+        }
+        inviteLookupJob = viewModelScope.launch {
+            try {
+                val preview = manager.previewInvite(cleanedCode)
+                if (_joinFamilyState.value.code == cleanedCode) {
+                    _joinFamilyState.update {
+                        it.copy(isLookingUp = false, preview = preview, inviteError = null)
+                    }
+                }
+            } catch (e: ApiException) {
+                if (_joinFamilyState.value.code == cleanedCode) {
+                    val msg = if (e.errorCode == "invite_invalid") "邀请码无效" else e.message
+                    _joinFamilyState.update {
+                        it.copy(isLookingUp = false, preview = null, inviteError = msg)
+                    }
+                }
+            } catch (e: Exception) {
+                if (_joinFamilyState.value.code == cleanedCode) {
+                    _joinFamilyState.update {
+                        it.copy(
+                            isLookingUp = false,
+                            preview = null,
+                            inviteError = e.message ?: "查询邀请码失败",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearCreateFamilyError() {
+        _joinFamilyState.update { it.copy(createError = null) }
+    }
+
+    fun submitJoinFamily() {
+        val manager = syncManager ?: return
+        val state = _joinFamilyState.value
+        if (state.isSubmitting || state.preview == null || state.code.length != 6) return
+        viewModelScope.launch {
+            _joinFamilyState.update { it.copy(isSubmitting = true, inviteError = null) }
+            try {
+                val family = manager.joinFamily(state.code)
+                _joinFamilyState.value = JoinFamilyUiState()
+                enterListOrDeferredShare()
+                showToast("已加入「${family.name}」")
+            } catch (e: ApiException) {
+                if (e.errorCode == "already_in_family") {
+                    runCatching { manager.refreshMe() }
+                    if (manager.sessionStore.session.value?.family != null) {
+                        enterListOrDeferredShare()
+                        return@launch
+                    }
+                }
+                val msg = if (e.errorCode == "invite_invalid") "邀请码无效" else e.message
+                _joinFamilyState.update { it.copy(isSubmitting = false, preview = null, inviteError = msg) }
+            } catch (e: Exception) {
+                _joinFamilyState.update {
+                    it.copy(isSubmitting = false, inviteError = e.message ?: "加入家庭失败")
+                }
+            }
+        }
+    }
+
+    fun submitCreateFamily(name: String) {
+        val manager = syncManager ?: return
+        if (_joinFamilyState.value.isSubmitting) return
+        viewModelScope.launch {
+            _joinFamilyState.update { it.copy(isSubmitting = true, createError = null) }
+            try {
+                manager.createFamily(name)
+                _joinFamilyState.value = JoinFamilyUiState()
+                _familyInviteState.value = FamilyInviteUiState()
+                _uiState.update { it.copy(screen = AppScreen.FamilyInvite(fromCreation = true)) }
+            } catch (e: ApiException) {
+                if (e.errorCode == "already_in_family") {
+                    runCatching { manager.refreshMe() }
+                    if (manager.sessionStore.session.value?.family != null) {
+                        enterListOrDeferredShare()
+                        return@launch
+                    }
+                }
+                _joinFamilyState.update { it.copy(isSubmitting = false, createError = e.message) }
+            } catch (e: Exception) {
+                _joinFamilyState.update {
+                    it.copy(isSubmitting = false, createError = e.message ?: "创建家庭失败")
+                }
+            }
+        }
+    }
+
+    fun openFamilyInvite() {
+        _familyInviteState.value = FamilyInviteUiState()
+        _uiState.update { it.copy(screen = AppScreen.FamilyInvite(fromCreation = false)) }
+    }
+
+    fun ensureInviteLoaded() {
+        val manager = syncManager ?: return
+        viewModelScope.launch {
+            runCatching { manager.refreshMe() }
+            val cached = manager.sessionStore.session.value?.cachedInvite
+            val now = System.currentTimeMillis()
+            if (cached != null && cached.expiresAt > now + 60_000L) {
+                return@launch
+            }
+            regenerateInvite(silentToast = true)
+        }
+    }
+
+    fun regenerateInvite(silentToast: Boolean = false) {
+        val manager = syncManager ?: return
+        if (_familyInviteState.value.isLoadingInvite) return
+        viewModelScope.launch {
+            _familyInviteState.update { it.copy(isLoadingInvite = true, errorMessage = null) }
+            try {
+                manager.createInvite()
+                _familyInviteState.update { it.copy(isLoadingInvite = false, errorMessage = null) }
+                if (!silentToast) {
+                    showToast("已生成新邀请码")
+                }
+            } catch (e: Exception) {
+                _familyInviteState.update {
+                    it.copy(isLoadingInvite = false, errorMessage = e.message ?: "获取邀请码失败")
+                }
+            }
+        }
+    }
+
+    fun logoutFromFamily() {
+        val manager = syncManager ?: return
+        viewModelScope.launch {
+            manager.logout(clearLocalData = true)
+            detailRequest.value = null
+            deferredShare = null
+            _joinFamilyState.value = JoinFamilyUiState()
+            _authForm.value = AuthFormState()
+            _uiState.update { it.copy(screen = AppScreen.Login, pendingShare = null) }
+            showToast("已退出登录")
+        }
+    }
+
+    fun logoutFromJoinScreen() {
+        val manager = syncManager ?: return
+        viewModelScope.launch {
+            // 尚未加入家庭时退出不清除未归属家庭的本地草创数据
+            manager.logout(clearLocalData = false)
+            _joinFamilyState.value = JoinFamilyUiState()
+            _authForm.value = AuthFormState()
+            _uiState.update { it.copy(screen = AppScreen.Login) }
+        }
+    }
+
+    private fun enterListOrDeferredShare() {
+        val stashed = deferredShare
+        deferredShare = null
+        if (stashed != null) {
+            handleShare(stashed)
+        } else {
+            openList()
+        }
+    }
+
+    // ---- 阶段 1 清单与算价导航及操作 ----
 
     fun openList() {
         detailRequest.value = null
@@ -157,6 +550,11 @@ class MainViewModel internal constructor(
     }
 
     fun handleShare(payload: SharePayload) {
+        if (syncManager != null && syncManager.sessionStore.session.value?.family == null) {
+            deferredShare = payload
+            showToast("请先登录并加入家庭")
+            return
+        }
         when (payload) {
             is SharePayload.Image -> handleSharedImage(payload.uri, payload.link, payload.storeHint)
             is SharePayload.Text -> handleSharedText(payload.rawText, payload.link, payload.storeHint)
@@ -449,9 +847,19 @@ class MainViewModel internal constructor(
 
     fun handleBack(): Boolean {
         return when (val current = _uiState.value.screen) {
+            is AppScreen.Login -> false
             is AppScreen.ItemList -> false
+            is AppScreen.JoinFamily -> {
+                logoutFromJoinScreen()
+                true
+            }
+            is AppScreen.FamilyInvite -> {
+                enterListOrDeferredShare()
+                true
+            }
             is AppScreen.QaPreview -> {
-                openList()
+                val target = initialScreenFor(syncManager)
+                _uiState.update { it.copy(screen = target, pendingShare = null) }
                 true
             }
             is AppScreen.ItemForm -> {
@@ -483,6 +891,18 @@ class MainViewModel internal constructor(
             delay(2000)
             _uiState.update { state ->
                 if (state.toastMessage == message) state.copy(toastMessage = null) else state
+            }
+        }
+    }
+
+    companion object {
+        private fun initialScreenFor(syncManager: SyncManager?): AppScreen {
+            if (syncManager == null) return AppScreen.ItemList
+            val session = syncManager.sessionStore.session.value
+            return when {
+                session == null -> AppScreen.Login
+                session.family == null -> AppScreen.JoinFamily
+                else -> AppScreen.ItemList
             }
         }
     }
